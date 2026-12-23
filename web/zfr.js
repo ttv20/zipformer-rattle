@@ -3,6 +3,8 @@
 //   const engine = await Zfr.load(await fetch('general.zfp'), wasm => fetch(wasm))
 //   const stream = engine.stream(6, true); stream.push(samples); stream.text; stream.finish(); stream.end()
 //
+// gpu.js can run the encoder of whole recordings on a GPU.
+//
 // Several threads need a page with crossOriginIsolated. Then this has to run in a worker, since the main
 // thread of a page may not wait for others.
 
@@ -104,21 +106,34 @@ export class Zfr {
 
 class Stream {
   constructor({ x, memory, engine, threads }, beam, live) {
-    Object.assign(this, { x, memory, engine, tail: x.zfr_tail(engine, live), at: x.zfr_stream(engine, beam, threads, live) })
+    Object.assign(this, { x, memory, engine, live, tail: x.zfr_tail(engine, live), at: x.zfr_stream(engine, beam, threads, live) })
   }
 
   /** Takes samples at 16 kHz, in [-1, 1]. */
-  push(samples) {
-    const { x } = this, to = x.zfr_alloc(samples.length * 4)
-    new Float32Array(this.memory.buffer, to, samples.length).set(samples)
-    x.zfr_push(this.engine, this.at, to, samples.length)
-    x.zfr_free(to, samples.length * 4)
+  push(samples) { this.give('zfr_push', samples) }
+
+  give(to, numbers) {
+    const { x } = this, at = x.zfr_alloc(numbers.length * 4)
+    new Float32Array(this.memory.buffer, at, numbers.length).set(numbers)
+    x[to](this.engine, this.at, at, numbers.length)
+    x.zfr_free(at, numbers.length * 4)
   }
 
-  /** Ends the sound, after the silence that the model needs for the last word. */
-  finish() {
+  /**
+   * Ends the sound, after the silence that the model needs for the last word. With a `Gpu` from gpu.js, it gives a promise.
+   * Live streams, and what that GPU can't do, stay on the processor.
+   */
+  finish(gpu) {
     this.push(new Float32Array(this.tail * 16000))
-    this.x.zfr_finish(this.engine, this.at)
+    const here = () => this.x.zfr_finish(this.engine, this.at)
+    return gpu && !this.live ? gpu.encode(...this.features()).then(rows => this.give('zfr_search', rows), here) : here()
+  }
+
+  /** The features of a whole recording, and how many frames they are. */
+  features() {
+    const { x } = this, n = x.zfr_alloc(4), at = x.zfr_features(this.engine, this.at, n), frames = new Uint32Array(this.memory.buffer, n, 1)[0]
+    x.zfr_free(n, 4)
+    return [new Float32Array(this.memory.buffer, at, frames * 80).slice(), frames]
   }
 
   get text() {

@@ -145,6 +145,45 @@ pub unsafe extern "C" fn zfr_finish(engine: *const Engine, stream: *mut Handle) 
     unsafe { (*engine).finish(&mut (*stream).stream) }
 }
 
+/// For the encoder on a GPU, in web/gpu.js: ends a whole recording like `zfr_finish`, but gives its features, `n` rows
+/// of 80, instead of running the encoder.
+///
+/// # Safety
+/// See `zfr_push`.
+#[cfg(target_arch = "wasm32")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zfr_features(engine: *const Engine, stream: *mut Handle, n: *mut usize) -> *const f32 {
+    let features = unsafe { (*engine).features(&mut (*stream).stream) };
+    unsafe { *n = features.len() / fbank::BANDS };
+    features.as_ptr()
+}
+
+/// Goes on to the text from `count` numbers that such an encoder made of them. `zfr_finish` can do so without them.
+///
+/// # Safety
+/// See `zfr_push`.
+#[cfg(target_arch = "wasm32")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zfr_search(engine: *const Engine, stream: *mut Handle, rows: *const f32, count: usize) {
+    unsafe { (*engine).search(&mut (*stream).stream, std::slice::from_raw_parts(rows, count)) }
+}
+
+/// The model as it is in memory, where each four inputs' weights are in groups of `zfr_group`.
+///
+/// # Safety
+/// See `zfr_tail`.
+#[cfg(target_arch = "wasm32")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zfr_file(engine: *const Engine) -> *const u8 {
+    unsafe { &*engine }.file.all().as_ptr()
+}
+
+#[cfg(target_arch = "wasm32")]
+#[unsafe(no_mangle)]
+pub extern "C" fn zfr_group() -> usize {
+    linear::GROUP
+}
+
 /// # Safety
 /// See `zfr_push`.
 #[unsafe(no_mangle)]

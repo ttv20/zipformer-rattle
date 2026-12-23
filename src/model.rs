@@ -119,7 +119,7 @@ pub struct Tensor {
 }
 
 pub struct File {
-    data: Arc<Bytes>,
+    pub data: Arc<Bytes>,
     tensors: Vec<Tensor>,
 }
 

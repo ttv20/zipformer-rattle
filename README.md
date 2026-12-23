@@ -51,6 +51,7 @@ INT8 ONNX exports of icefall's Zipformer2 transducers with the "66M" layer sizes
 - **More alternatives:** `zfr_distinct` keeps the beam full of different texts, where the usual search may have fewer once it merges those that are equal. The text may then differ from that of a plain `zfr_stream`.
 - **A search of your own:** `zfr_encode`, `zfr_decoder` and `zfr_joiner` run the parts of the model one at a time.
 - **Browser:** `web/zfr.js` picks the right `.wasm` file. Run it in a worker. On a page with `crossOriginIsolated` it uses up to 4 threads, and otherwise one. Tested in Chromium and node, and not yet in Safari.
+- **A GPU in the browser:** `web/gpu.js` runs the encoder of whole recordings of up to 40 seconds with WebGPU. `Gpu.load` compares it with the processor on ten seconds of sound, and gives nothing if it is slower or inexact there. Loading takes one to three seconds, in which the engine can already transcribe on the processor. Live streams stay there, since their chunks are too small to gain.
 - **Threads for one stream:** `--threads N`, or `threads` of `zfr_stream`. The text is the same with any number.
 
 ```python
@@ -64,6 +65,10 @@ z.score(r, 10, 20, (-1, 0), [[5, 7], [5, 9]])            # log P(steps 10 to 19 
 const engine = await Zfr.load(await fetch('model.zfp'), wasm => fetch(wasm))
 const stream = engine.stream(4, true) // a beam of 4, live
 stream.push(samples); console.log(stream.text); stream.finish(); stream.end()
+
+const gpu = await Gpu.load(engine) // undefined if it wouldn't help
+const whole = engine.stream()
+whole.push(samples); await whole.finish(gpu); console.log(whole.text); whole.end()
 ```
 
 ## Model files
@@ -153,6 +158,8 @@ build/dump model.zfr sound.f32 build/d && python tests/parity.py BUNDLE_FOLDER s
 The output is not bit for bit that of sherpa-onnx. Dynamic quantization turns any difference in rounding into a change of 2 to 4% in the encoder's output, and ONNX Runtime changes as much by itself when its input gets noise of 10⁻⁵. The converter also rounds the large convolutions at the input to INT8. The Rattle, AVX2 and AVX-VNNI builds give the same text. WebAssembly adds in a different order, so that a word may rarely differ.
 
 The ARM build computes in floats of 16 bits between the INT8 layers, which takes about a fifth off its time on one thread and a third off its memory. That changes some texts and not how good they are: 13,781 errors became 13,776 in four runs over the 792 Hebrew test recordings of FLEURS (13,549 words), with two models, whole and live. Without `+fp16` it computes in 32 bits like the others.
+
+The encoder on a GPU scales the inputs of its INT8 products row by row, and not all rows together, so that its texts differ in some words, too. On the same recordings, whole and with the two models, it made 6,670 errors and WebAssembly on the processor 6,651, which is within chance.
 
 ## Credits
 
