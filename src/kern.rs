@@ -270,7 +270,7 @@ pub unsafe fn taps(bias: *const f32, x: *const f32, line: usize, rows: usize, co
 }
 
 /// One frame of the first convolution: 3 by 3 inputs of one channel to 8. `x` has three lines, and `w`
-/// is from `pack`.
+/// is from `pack_rows`.
 #[inline(never)]
 pub fn first(x: &[f32], w: &[f32], bias: &[f32], stride: usize, out: &mut [f32]) {
     let (line, cols) = (x.len() / 3, out.len() / 8);
@@ -475,17 +475,8 @@ pub fn sum_exp(x: &[f32], top: f32) -> f32 {
 }
 
 pub fn sum(x: &[f32]) -> f32 {
-    let mut all = F::splat(0.0);
     let parts = x.chunks_exact(W);
-    let mut rest = 0.0;
-    for v in parts.remainder() {
-        rest += *v;
-    }
-    for c in parts {
-        all += F::from_slice(c);
-    }
-    for v in all.to_array() {
-        rest += v;
-    }
-    rest
+    let rest = parts.remainder();
+    let all = parts.fold(F::splat(0.0), |all, c| all + F::from_slice(c)).to_array();
+    rest.iter().chain(&all).sum()
 }

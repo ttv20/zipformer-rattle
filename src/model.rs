@@ -40,20 +40,24 @@ impl Bytes {
             fn posix_fadvise(file: i32, from: i64, size: i64, advice: i32) -> i32;
         }
         unsafe fn free(at: *mut u8, size: usize) {
+            // SAFETY: `mmap` below gave them, and `Bytes` calls this once.
             unsafe { munmap(at.cast(), size) };
         }
         let error = |e: std::io::Error| format!("{}: {}", path, e);
         let file = std::fs::File::open(path).map_err(error)?;
         let size = file.metadata().map_err(error)?.len() as usize;
         // POSIX_FADV_WILLNEED reads all of it at once, where a page at a time would ask for small parts.
+        // SAFETY: it only advises about an open file.
         unsafe { posix_fadvise(file.as_raw_fd(), 0, 0, 3) };
         // PROT_READ, with PROT_WRITE only if `File::new` changes the pages, as each then becomes a copy.
         let access = if linear::GROUP == 4 { 1 } else { 3 };
         // MAP_PRIVATE | MAP_POPULATE, so that the first words don't wait for the disk.
+        // SAFETY: a new mapping, at a place that the system picks.
         let at = unsafe { mmap(std::ptr::null_mut(), size, access, 0x8002, file.as_raw_fd(), 0) };
         if at as isize == -1 {
             return Err(error(std::io::Error::last_os_error()));
         }
+        // SAFETY: the pages are this mapping's own, as long as nobody cuts the file short.
         Ok(unsafe { Bytes::new(at.cast(), size, free) })
     }
 
@@ -75,6 +79,9 @@ impl Bytes {
 
     /// The bytes of the file that the engine runs from, if these are the small one's.
     pub fn whole(self, threads: usize) -> Result<Bytes, String> {
+        if !intact(self.all()) {
+            return Err("the model is damaged".to_string());
+        }
         if self.all().starts_with(b"ZFP1") { unpack(self.all(), threads).map(Bytes::own) } else { Ok(self) }
     }
 
@@ -112,6 +119,26 @@ pub struct File {
 
 pub fn word(d: &[u8], at: usize) -> usize {
     u32::from_le_bytes([d[at], d[at + 1], d[at + 2], d[at + 3]]) as usize
+}
+
+/// Whether what decides how a file is read is as it was written, by the last 12 bytes: b"SUM1", u32 how many
+/// bytes from the start that is, and u32 their Adler-32. Older files don't have them.
+fn intact(d: &[u8]) -> bool {
+    let end = d.len().saturating_sub(12);
+    if !d[end..].starts_with(b"SUM1") {
+        return true;
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    // As many as fit in 32 bits.
+    for part in d[..word(d, end + 4).min(end)].chunks(5552) {
+        for v in part {
+            a += *v as u32;
+            b += a;
+        }
+        a %= 65521;
+        b %= 65521;
+    }
+    word(d, end + 8) == (b << 16 | a) as usize
 }
 
 /// What a file has, by the table at its start.
@@ -165,10 +192,7 @@ impl File {
     }
 
     fn get(&self, name: &str) -> &Tensor {
-        match self.find(name) {
-            Some(t) => t,
-            None => panic!("the model has no tensor {}", name),
-        }
+        self.find(name).unwrap_or_else(|| panic!("the model has no tensor {}", name))
     }
 
     pub fn dims(&self, name: &str) -> &[usize] {

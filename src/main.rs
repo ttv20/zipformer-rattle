@@ -52,39 +52,28 @@ fn sound(path: &str) -> Result<Vec<f32>, String> {
     Err(format!("{}: no samples", path))
 }
 
+fn number<T: std::str::FromStr>(name: &str, value: Option<String>) -> Result<T, String> {
+    value.and_then(|v| v.parse::<T>().ok()).ok_or(format!("{} needs a number", name))
+}
+
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() == 3 && args[0] == "--unpack" {
         return model::unpacked(&args[1], &args[2]);
     }
-    let mut live = false;
-    let (mut beam, mut threads, mut tail, mut repeat, mut times) = (4usize, 1usize, None, 1usize, false);
+    let (mut beam, mut threads, mut tail, mut repeat, mut live, mut times) = (4usize, 1usize, None, 1usize, false, false);
     let mut files: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let value = || args.get(i + 1).ok_or(format!("{} needs a number", args[i]));
-        match args[i].as_str() {
-            "--beam" => beam = value()?.parse::<usize>().map_err(|_| "--beam needs a whole number".to_string())?.max(1),
-            "--threads" => threads = value()?.parse::<usize>().map_err(|_| "--threads needs a whole number".to_string())?,
-            "--tail" => tail = Some(value()?.parse::<f32>().map_err(|_| "--tail needs seconds".to_string())?),
-            "--repeat" => repeat = value()?.parse::<usize>().map_err(|_| "--repeat needs a whole number".to_string())?.max(1),
-            "--live" => {
-                live = true;
-                i += 1;
-                continue;
-            }
-            "--times" => {
-                times = true;
-                i += 1;
-                continue;
-            }
-            _ => {
-                files.push(args[i].clone());
-                i += 1;
-                continue;
-            }
+    let mut rest = args.into_iter();
+    while let Some(a) = rest.next() {
+        match a.as_str() {
+            "--beam" => beam = number::<usize>(&a, rest.next())?.max(1),
+            "--threads" => threads = number(&a, rest.next())?,
+            "--tail" => tail = Some(number::<f32>(&a, rest.next())?),
+            "--repeat" => repeat = number::<usize>(&a, rest.next())?.max(1),
+            "--live" => live = true,
+            "--times" => times = true,
+            _ => files.push(a),
         }
-        i += 2;
     }
     if files.len() < 2 {
         return Err("usage: zfr MODEL.zfr [--live] [--beam N] [--threads N] [--tail SECONDS] [--repeat N] [--times] SOUND...".to_string());
@@ -123,7 +112,7 @@ fn run() -> Result<(), String> {
         }
     }
     #[cfg(feature = "calibrate")]
-    for (at, _, sums, rows) in linear::SEEN.lock().unwrap().iter() {
+    for (at, sums, rows) in linear::SEEN.lock().unwrap().iter() {
         let mean: Vec<u8> = sums.iter().flat_map(|v| (*v / *rows as f32).to_le_bytes()).collect();
         let folder = std::env::var("SEEN").map_err(|e| e.to_string())?;
         std::fs::write(format!("{}/{}", folder, at), &mean).map_err(|e| e.to_string())?;

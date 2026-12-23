@@ -40,7 +40,7 @@ fn main() {
     if mode.chunk == 0 {
         rows = e.run(&features, features.len() / 80, mode, &mut state);
     } else {
-        let reads = mode.chunk + mode.ahead();
+        let reads = mode.chunk + encoder::AHEAD;
         let mut at = 0;
         while features.len() / 80 >= at + reads {
             rows.extend(e.run(&features[at * 80..(at + reads) * 80], reads, mode, &mut state));

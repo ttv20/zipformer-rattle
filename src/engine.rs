@@ -1,7 +1,7 @@
 //! A recognizer: samples in, text out. The same calls serve both kinds of models. One that streams
 //! decodes as the sound arrives, and the other waits for its end.
 
-use crate::encoder::{Encoder, Mode, State};
+use crate::encoder::{AHEAD, Encoder, Mode, State};
 use crate::fbank::{BANDS, Fbank};
 use crate::model::{Bytes, File};
 use crate::search::{Search, Transducer};
@@ -99,7 +99,7 @@ impl Engine {
             return;
         }
         // sherpa-onnx waits for one frame more than a chunk reads.
-        let reads = chunk + mode.ahead();
+        let reads = chunk + AHEAD;
         while s.features.len() / BANDS > reads {
             team.gather(|| {
                 let rows = self.encoder.run(&s.features[..reads * BANDS], reads, mode, &mut s.state);

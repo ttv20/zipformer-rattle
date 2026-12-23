@@ -4,6 +4,7 @@
 //! attention and convolutions need of the past. A recording is a stream of one chunk.
 
 use crate::linear::{self, Linear};
+use crate::fbank::BANDS;
 use crate::kern::{self, F, Fuse, NR, W, gemm, pack_rows, room};
 use crate::model::File;
 use crate::team::{Shared, Team};
@@ -505,7 +506,7 @@ struct Embed {
 }
 
 const CHANNELS: usize = 128;
-const BANDS: usize = 19;
+const PLACES: usize = 19; // that the convolutions leave of a frame's bands
 const PART: usize = 16; // frames of the image at a time
 
 /// A convolution as a matrix product, by what a patch holds.
@@ -513,11 +514,11 @@ struct Patch {
     size: usize,
     k: usize,
     n: usize,
-    weights: Weights,
+    weights: Kernel,
 }
 
 /// The file has the small convolutions in floats.
-enum Weights {
+enum Kernel {
     Float(Vec<f32>, Vec<f32>),
     Small(Linear),
 }
@@ -527,20 +528,20 @@ impl Patch {
         let key = format!("{}.weight", name);
         if f.find(&key).is_none() {
             let linear = f.linear(name);
-            return Patch { size, k: linear.k, n: linear.n, weights: Weights::Small(linear) };
+            return Patch { size, k: linear.k, n: linear.n, weights: Kernel::Small(linear) };
         }
         let (k, n) = (f.dims(&key)[0], f.dims(&key)[1]);
         let mut packed = Vec::new();
         pack_rows(&f.floats(&key), n, k, n, &mut packed);
-        Patch { size, k, n, weights: Weights::Float(packed, f.floats(&format!("{}.bias", name))) }
+        Patch { size, k, n, weights: Kernel::Float(packed, f.floats(&format!("{}.bias", name))) }
     }
 
     /// Maps `rows` patches to `n` numbers each.
     fn apply(&self, patches: &[f32], rows: usize, out: &mut [f32], q: &mut Vec<linear::Q>, team: &Team) {
         assert!(out.len() >= rows * self.n);
         match &self.weights {
-            Weights::Small(linear) => linear.run(patches, rows, out, q, team),
-            Weights::Float(w, bias) => {
+            Kernel::Small(linear) => linear.run(patches, rows, out, q, team),
+            Kernel::Float(w, bias) => {
                 // SAFETY: the assertion above.
                 unsafe { gemm(patches, self.k, rows, w, self.k, self.n, out.as_mut_ptr(), self.n) };
                 for row in out[..rows * self.n].chunks_exact_mut(self.n) {
@@ -564,7 +565,7 @@ impl Patch {
             }
             lines
         };
-        if let (Weights::Float(w, bias), 1, 3, 8) = (&self.weights, from, self.size, self.n) {
+        if let (Kernel::Float(w, bias), 1, 3, 8) = (&self.weights, from, self.size, self.n) {
             for (r, out) in out.chunks_exact_mut(cols * 8).enumerate() {
                 kern::first(&padded(r), w, bias, stride.1, out);
             }
@@ -609,15 +610,15 @@ impl Embed {
     /// Gives the number of frames that it writes to `out`. A stream keeps three frames for later.
     fn run(&self, x: &[f32], t: usize, past: &mut Past, streams: bool, w: &mut Work, out: &mut Vec<f32>) -> usize {
         let Work { q, a, b, c, pack: wide, team, desks, .. } = w;
-        let (t, f) = self.convs[0].run(x, t, 80, (1, 1), 1, team, desks, a);
+        let (t, f) = self.convs[0].run(x, t, BANDS, (1, 1), 1, team, desks, a);
         kern::share(&mut a[..t * f * 8], team, kern::swoosh_r);
         let (t, f) = self.convs[1].run(a, t, f, (2, 2), 0, team, desks, b);
         kern::share(&mut b[..t * f * 32], team, kern::swoosh_r);
         let (t, f) = self.convs[2].run(b, t, f, (1, 2), 0, team, desks, a);
-        assert!(f == BANDS);
-        let row = BANDS * CHANNELS;
+        assert!(f == PLACES);
+        let row = PLACES * CHANNELS;
         kern::share(&mut a[..t * row], team, kern::swoosh_r);
-        let line = (BANDS + 6) * CHANNELS;
+        let line = (PLACES + 6) * CHANNELS;
         let made = if streams { t - 3 } else { t };
         let kept = if streams { a[(made - 3) * row..made * row].to_vec() } else { Vec::new() };
         // Some frames at a time, with three around them: the stream's past, or zeros, like the three
@@ -651,10 +652,10 @@ impl Embed {
             let n = (made - from).min(4);
             let hidden = room(c, n * row);
             let (made, image) = (Shared::new(hidden), &*image);
-            team.run(n * BANDS, &|i, _| {
+            team.run(n * PLACES, &|i, _| {
                 // SAFETY: each place has one task.
                 let o = unsafe { made.part(i * CHANNELS, CHANNELS) };
-                let near = &image[(y + i / BANDS) * line + i % BANDS * CHANNELS..][..6 * line + 7 * CHANNELS];
+                let near = &image[(y + i / PLACES) * line + i % PLACES * CHANNELS..][..6 * line + 7 * CHANNELS];
                 assert!(self.depth.len() == 49 * CHANNELS && self.depth_bias.len() == CHANNELS);
                 for c in (0..CHANNELS).step_by(8 * W) {
                     // SAFETY: `near` has seven rows of seven frequencies, and the assertion covers the rest.
@@ -664,10 +665,10 @@ impl Embed {
                     }
                 }
             });
-            let wide = room(wide, n * BANDS * self.wide.n);
-            self.wide.apply(hidden, n * BANDS, wide, q, team);
+            let wide = room(wide, n * PLACES * self.wide.n);
+            self.wide.apply(hidden, n * PLACES, wide, q, team);
             kern::share(wide, team, kern::swoosh_l);
-            self.narrow.apply(wide, n * BANDS, hidden, q, team);
+            self.narrow.apply(wide, n * PLACES, hidden, q, team);
             kern::zip(&mut a[from * row..][..n * row], hidden, |x, y| x + y);
         }
         past.0 = kept;
@@ -695,6 +696,9 @@ pub struct Encoder {
     pub modes: Vec<Mode>,
 }
 
+/// The frames that a chunk reads past those that it moves on by.
+pub const AHEAD: usize = 13;
+
 /// A way to run the same weights: over a whole recording, or over a stream. Only these differ.
 pub struct Mode {
     out: Linear,
@@ -707,11 +711,6 @@ impl Mode {
     fn new(f: &File, name: &str) -> Mode {
         let c = f.words(&format!("{}config", name));
         Mode { out: f.linear(&format!("{}encoder_proj", name)), chunk: c[1] as usize, left: c[2] as usize }
-    }
-
-    /// The frames that a chunk reads past those that it moves on by.
-    pub fn ahead(&self) -> usize {
-        if self.chunk == 0 { 0 } else { 13 }
     }
 }
 

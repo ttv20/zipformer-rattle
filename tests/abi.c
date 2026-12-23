@@ -32,7 +32,7 @@ static int seen(const zfr_paths_t *p, zfr_handle *s) { // path 0's own score is 
 static int parts(void) {
     size_t k, vocab, n;
     zfr_dims(engine, &k, &vocab);
-    zfr_parts_t *p = zfr_parts(engine, 2);
+    zfr_parts_t *p = zfr_parts(2);
     const float *rows = zfr_encode(engine, p, sound, count, &n);
     float *decoder = malloc(k * 4), *logits = malloc(vocab * 4);
     zfr_twice(engine, rows);

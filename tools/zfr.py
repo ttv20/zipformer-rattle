@@ -10,9 +10,12 @@ and NAME.sums (of each output's weights), padded to whole panels.
 A file may hold two ways to run the same weights: `config` and `encoder_proj` for whole recordings, and
 `live.config` and `live.encoder_proj` for streams.
 
+The last tensor, `sum`, lets the engine refuse a damaged file: b"SUM1", u32 how many bytes from the start it
+covers, which are those of the table and of both configs, and u32 their Adler-32.
+
 `load` and `pack` take the matrices as plain [inputs, outputs], without the sums.
 """
-import struct
+import struct, zlib
 import numpy as np
 
 KINDS = {'float32': 0, 'int8': 1, 'uint8': 2, 'int32': 3}
@@ -30,9 +33,11 @@ def matrix(t, key, w, scale, bias=None):
 
 def pack(t):
     """The file's head, its size, and (name, offset, array) for each tensor in it."""
-    t = dict(t)
+    # The configs go first, next to the table.
+    t = dict(sorted(t.items(), key=lambda kv: not kv[0].endswith('config'))) | {'sum': np.zeros(12, 'u1')}
     for k in [k for k in t if k.endswith('.w')]:
         t[k[:-1] + 'sums'] = np.pad(t[k].sum(0, dtype='i4'), (0, -t[k].shape[1] % 16))
+    t['sum'] = t.pop('sum')  # the last
     at = 8 + sum(2 + len(k.encode()) + 1 + 4 * v.ndim + 8 for k, v in t.items())
     head, parts = struct.pack('<4sI', b'ZFR2', len(t)), []
     for k, v in t.items():
@@ -41,7 +46,16 @@ def pack(t):
         head += struct.pack(f'<B{len(n)}sBB{v.ndim}IQ', len(n), n, KINDS[v.dtype.name], v.ndim, *v.shape, at)
         parts.append((k, at, np.ascontiguousarray(data)))
         at += data.nbytes
+    start = bytearray(head)
+    for k, place, v in parts:
+        if k.endswith('config'):
+            start += b'\0' * (place - len(start)) + v.tobytes()
+    parts[-1][2][:] = np.frombuffer(checksum(start), 'u1')
     return head, at, parts
+
+
+def checksum(start):
+    return struct.pack('<4sII', b'SUM1', len(start), zlib.adler32(start))
 
 
 def save(t, path):
@@ -67,6 +81,6 @@ def load(path):
             k, n = -(-dims[0] // 4), -(-dims[1] // 16)
             w = np.frombuffer(d, 'i1', k * n * 64, start).reshape(n, k, 16, 4).transpose(1, 3, 0, 2)
             t[name] = w.reshape(4 * k, 16 * n)[:dims[0], :dims[1]]
-        elif not name.endswith('.sums'):
+        elif name != 'sum' and not name.endswith('.sums'):
             t[name] = np.frombuffer(d, {0: 'f4', 2: 'u1', 3: 'i4'}[kind], int(np.prod(dims)), start).reshape(dims)
     return t

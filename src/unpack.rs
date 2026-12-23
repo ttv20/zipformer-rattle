@@ -8,6 +8,7 @@
 //!        each `CHUNK`, and the chunks. A code times the step is the number. A matrix has the codes alone.
 //!     3  as one f32, for all of its places
 //!     4  not at all: the sums of the matrix's columns
+//! and at the end the 12 bytes that `model::intact` reads, here for all that is before them.
 
 use crate::linear::PANEL;
 use crate::model::{Tensor, table, word};

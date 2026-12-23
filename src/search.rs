@@ -1,6 +1,5 @@
 //! The transducer's decoder and joiner, and the modified beam search of icefall and sherpa-onnx:
 //! at most one token for each frame.
-#![allow(dead_code)] // Only the library reads `Detail`.
 
 use crate::linear::{self, Linear};
 use crate::kern::{self, F, W, room};
@@ -9,6 +8,9 @@ use crate::team::Team;
 use std::collections::HashMap;
 use std::simd::prelude::*;
 use std::sync::Arc;
+
+/// The pairs of tokens whose outputs are kept, some 8 MB.
+const KNOWN: usize = 4096;
 
 pub struct Transducer {
     embedding: Vec<f32>,
@@ -38,7 +40,9 @@ pub(crate) struct Node {
     /// The encoder's row that emitted it, and with `Detail` also the step and how sure the model was of
     /// this token, given that it emitted one: log p(token) - log(1 - p(blank)).
     frame: u32,
+    #[allow(dead_code)] // Only the library reads it, here and below.
     pub(crate) step: u32,
+    #[allow(dead_code)]
     pub(crate) sure: f32,
 }
 
@@ -64,6 +68,14 @@ impl Path {
     }
 }
 
+/// A path that left the beam, at which step, and the score of the best path there.
+#[allow(dead_code)]
+pub(crate) struct Fell {
+    pub(crate) path: Path,
+    pub(crate) step: u32,
+    pub(crate) best: f32,
+}
+
 /// What a search keeps on request, besides the paths of its beam.
 pub(crate) struct Detail {
     /// How far below its step's best path a path may be, to be noted as it leaves the beam.
@@ -71,9 +83,8 @@ pub(crate) struct Detail {
     pub(crate) rows: Vec<f32>,
     /// The row of each step. The second step of a row has the mask.
     pub(crate) steps: Vec<u32>,
-    /// The paths that left the beam, each with the step and the score of its best path. A text that left it
-    /// more than once is here with its highest score.
-    pub(crate) fell: HashMap<(u64, usize), (Path, u32, f32)>,
+    /// The paths that left the beam. A text that left it more than once is here with its highest score.
+    pub(crate) fell: HashMap<(u64, usize), Fell>,
     /// For each path of this step, the log of its odds of any token but blank, on the scale of the logits.
     any: Vec<f32>,
 }
@@ -84,7 +95,7 @@ pub struct Search {
     pub(crate) paths: Vec<Path>,
     pub(crate) detail: Option<Detail>,
     /// The decoder's output for each pair of tokens so far.
-    known: HashMap<(i32, i32), usize>,
+    known: HashMap<[i32; 2], usize>,
     pub(crate) outputs: Vec<f32>,
     frame: u32,
     pub(crate) joined: Vec<f32>,
@@ -138,7 +149,15 @@ impl Search {
         path
     }
 
+    /// The tokens up to `node`, in order.
+    pub(crate) fn trail(&self, node: usize) -> Vec<&Node> {
+        let mut out: Vec<&Node> = std::iter::successors(node.checked_sub(1), |at| self.nodes[*at].before.checked_sub(1)).map(|at| &self.nodes[at]).collect();
+        out.reverse();
+        out
+    }
+
     /// Asks for `Detail`, before the first row.
+    #[allow(dead_code)]
     pub fn detail(&mut self, gap: f32) {
         self.detail = Some(Detail { gap, rows: Vec::new(), steps: Vec::new(), fell: HashMap::new(), any: Vec::new() });
     }
@@ -207,12 +226,12 @@ impl Transducer {
 
     /// Where `outputs` has the decoder's output for two tokens.
     pub(crate) fn output(&self, last: [i32; 2], s: &mut Search) -> usize {
-        if let Some(at) = s.known.get(&(last[0], last[1])) {
+        if let Some(at) = s.known.get(&last) {
             return *at;
         }
         let at = s.outputs.len();
         self.decode(last, &mut s.outputs, &mut s.q);
-        s.known.insert((last[0], last[1]), at);
+        s.known.insert(last, at);
         at
     }
 
@@ -257,6 +276,11 @@ impl Transducer {
 
     fn step(&self, row: &[f32], masked: bool, s: &mut Search) {
         let (dim, vocab, n) = (self.joiner.k, self.joiner.n, s.paths.len());
+        // So that a stream of hours doesn't grow.
+        if s.known.len() > KNOWN {
+            s.known.clear();
+            s.outputs.clear();
+        }
         room(&mut s.joined, n * dim);
         for p in 0..n {
             let at = self.output(s.paths[p].last, s);
@@ -318,8 +342,8 @@ impl Transducer {
             if let Some(d) = &mut s.detail {
                 let step = d.steps.len() as u32 - 1;
                 for path in fell {
-                    if d.fell.get(&path.key()).is_none_or(|old| old.0.score < path.score) {
-                        d.fell.insert(path.key(), (path, step, top));
+                    if d.fell.get(&path.key()).is_none_or(|old| old.path.score < path.score) {
+                        d.fell.insert(path.key(), Fell { path, step, best: top });
                     }
                 }
             }
@@ -335,15 +359,7 @@ impl Transducer {
                 top = p;
             }
         }
-        let mut out = Vec::new();
-        let mut at = top.node;
-        while at > 0 {
-            let node = &s.nodes[at - 1];
-            out.push((node.token as usize, node.frame));
-            at = node.before;
-        }
-        out.reverse();
-        out
+        s.trail(top.node).iter().map(|n| (n.token as usize, n.frame)).collect()
     }
 
     pub fn text(&self, tokens: &[(usize, u32)]) -> String {

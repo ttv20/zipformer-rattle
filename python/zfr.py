@@ -25,7 +25,7 @@ _CALLS = {
     'zfr_text': (C.c_char_p, _P, _P), 'zfr_end': (None, _P),
     'zfr_detail': (None, _P, C.c_float), 'zfr_paths': (C.POINTER(_Paths), _P),
     'zfr_score': (None, _P, _P, _N, _N, C.c_int32, C.c_int32, C.POINTER(C.c_int32), C.POINTER(_N), _N, _F),
-    'zfr_parts': (_P, _P, _N), 'zfr_parts_end': (None, _P), 'zfr_dims': (None, _P, C.POINTER(_N), C.POINTER(_N)),
+    'zfr_parts': (_P, _N), 'zfr_parts_end': (None, _P), 'zfr_dims': (None, _P, C.POINTER(_N), C.POINTER(_N)),
     'zfr_encode': (_F, _P, _P, _F, _N, C.POINTER(_N)), 'zfr_twice': (C.c_bool, _P, _F),
     'zfr_decoder': (None, _P, _P, C.c_int32, C.c_int32, _F),
     'zfr_joiner': (None, _P, _P, _F, _F, _N, C.c_bool, _F), 'zfr_has_vnni': (C.c_bool,),
@@ -81,7 +81,7 @@ class Zfr:
         self.engine = self.lib.zfr_open(str(path).encode(), threads)
         if not self.engine:
             raise RuntimeError(f'not a model: {path}')
-        self.parts = self.lib.zfr_parts(self.engine, threads)
+        self.parts = self.lib.zfr_parts(threads)
         k, vocab = _N(), _N()
         self.lib.zfr_dims(self.engine, C.byref(k), C.byref(vocab))
         self.k, self.vocab = k.value, vocab.value

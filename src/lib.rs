@@ -92,7 +92,7 @@ fn handle(engine: Result<Engine, String>) -> *mut Engine {
 /// The silence, in seconds, that the model needs after the sound.
 ///
 /// # Safety
-/// `engine` is from `zfr_load`, here and below.
+/// `engine` is from `zfr_open` or `zfr_load`, here and below.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zfr_tail(engine: *const Engine, live: bool) -> f32 {
     unsafe { &*engine }.tail(live)

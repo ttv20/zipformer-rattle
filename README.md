@@ -45,7 +45,7 @@ INT8 ONNX exports of icefall's Zipformer2 transducers with the "66M" layer sizes
 
 ## Using it
 
-- **C and Android:** `src/zfr.h`. `zfr_open(path)` runs from the model's file itself, which must not change meanwhile: to replace a model, write a new file and move it into place. Threads may share an engine, with a stream for each, which is also how to transcribe a long recording in parallel.
+- **C and Android:** `src/zfr.h`. `zfr_open(path, threads)` runs from the model's file itself, which must not change meanwhile: to replace a model, write a new file and move it into place. Threads may share an engine, with a stream for each, which is also how to transcribe a long recording in parallel.
 - **Python, on Windows and Linux:** `python/zfr.py` calls the library through `ctypes`, and picks the AVX-VNNI build where the processor has it.
 - **More than the text:** after `zfr_detail`, `zfr_paths` also gives the paths that left the beam or came second, for alternatives to words, and for each token when it was emitted and how sure the model was of it. `zfr_score` tells how well given texts fit a part of the sound. The text stays the same.
 - **A search of your own:** `zfr_encode`, `zfr_decoder` and `zfr_joiner` run the parts of the model one at a time.

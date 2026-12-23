@@ -21,7 +21,7 @@ import argparse, re, struct, subprocess, tempfile
 from multiprocessing import Pool
 from pathlib import Path
 import numpy as np, scipy.linalg as sl
-from zfr import load, matrix, pack
+from zfr import checksum, load, matrix, pack
 
 # Each kind of layer's step, by the encoder's stack. Out of the change in the words' probabilities when
 # only those layers were rounded, in Zipformer2 66M.
@@ -146,7 +146,7 @@ def main():
     layers.sort(key=lambda k: -t[k + '.w'].size)
     with tempfile.TemporaryDirectory() as folder, Pool() as pool:
         tool = Path(__file__).parent.parent / 'build/zfr-calibrate'
-        subprocess.run([tool, a.model, *a.sounds], check=True, env={**os.environ, 'SEEN': folder}, capture_output=True)
+        subprocess.run([tool, a.model, *a.sounds], check=True, env={**os.environ, 'SEEN': folder}, stdout=subprocess.DEVNULL)
         real = lambda k: t[k + '.w'].astype('f8') * t[k + '.s'][:t[k + '.w'].shape[1]]
         jobs = ((k, real(k), f'{folder}/{where[k + ".w"]}', a.step) for k in layers)
         for name, codes, step in pool.imap_unordered(shrink, jobs):
@@ -154,14 +154,14 @@ def main():
         head, size, parts = pack(t)
         kept = pool.map(keep, [(k, v, t.get(k)[:t[k[:-1] + 'w'].shape[1]] if k.endswith('.s') else None) for k, _, v in parts], chunksize=8)
     at = 16 + len(head) + 9 * len(kept)
-    with open(a.out, 'wb') as f:
-        f.write(struct.pack('<4sIQ', b'ZFP1', len(head), size) + head)
-        for how, data in kept:
-            f.write(struct.pack('<BII', how, at, len(data)))
-            at += len(data)
-        for _, data in kept:
-            f.write(data)
-    print(a.out, at, 'bytes, from', size)
+    out = bytearray(struct.pack('<4sIQ', b'ZFP1', len(head), size) + head)
+    for how, data in kept:
+        out += struct.pack('<BII', how, at, len(data))
+        at += len(data)
+    out += b''.join(data for _, data in kept)
+    out += checksum(out)
+    Path(a.out).write_bytes(out)
+    print(a.out, len(out), 'bytes, from', size)
 
 
 if __name__ == '__main__':

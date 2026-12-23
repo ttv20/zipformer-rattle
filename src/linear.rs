@@ -40,25 +40,25 @@ pub fn regroup(w: &mut [i8]) {
     }
 }
 
-/// For tools/shrink.py: where each layer's weights are in the file, its number of inputs, the sum of its
-/// rows' products with themselves, and how many rows there were.
+/// For tools/shrink.py: where each layer's weights are in the file, the sum of its rows'
+/// products with themselves, and how many rows there were.
 #[cfg(feature = "calibrate")]
-pub static SEEN: std::sync::Mutex<Vec<(usize, usize, Vec<f32>, usize)>> = std::sync::Mutex::new(Vec::new());
+pub static SEEN: std::sync::Mutex<Vec<(usize, Vec<f32>, usize)>> = std::sync::Mutex::new(Vec::new());
 
 #[cfg(feature = "calibrate")]
 fn see(x: &[f32], t: usize, k: usize, of: usize) {
     let mut all = SEEN.lock().unwrap();
     let i = all.iter().position(|s| s.0 == of).unwrap_or(all.len());
     if i == all.len() {
-        all.push((of, k, vec![0f32; k * k], 0));
+        all.push((of, vec![0f32; k * k], 0));
     }
     let turned: Vec<f32> = (0..k * t).map(|i| x[i % t * k + i / t]).collect();
     let (mut packed, mut made) = (Vec::new(), vec![0f32; k * k]);
     pack_rows(x, k, t, k, &mut packed);
     // SAFETY: `made` has k rows of k.
     unsafe { gemm(&turned, t, k, &packed, t, k, made.as_mut_ptr(), k) };
-    zip(&mut all[i].2, &made, |a, b| a + b);
-    all[i].3 += t;
+    zip(&mut all[i].1, &made, |a, b| a + b);
+    all[i].2 += t;
 }
 
 impl Linear {

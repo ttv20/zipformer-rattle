@@ -2,13 +2,13 @@
 //! token, and how well given texts fit a part of the sound. The caller asks before the first sound:
 //!
 //!     zfr_detail(stream, gap)                 then zfr_push and zfr_finish, as always
-//!     paths = zfr_paths(stream)               flat arrays, described in zfr.h, until the stream's next call
+//!     paths = zfr_paths(stream)               flat arrays, described in zfr.h
 //!     zfr_score(engine, stream, from, to, a, b, tokens, counts, n, out)
 
 use crate::Handle;
 use crate::engine::Engine;
 use crate::kern::room;
-use crate::search::{Path, Search, Transducer, join, log_add, log_sum};
+use crate::search::{Fell, Path, Search, Transducer, join, log_add, log_sum};
 
 /// `Flat`'s arrays, as `zfr_paths` in zfr.h.
 #[repr(C)]
@@ -42,18 +42,11 @@ pub struct Held(#[allow(dead_code)] Flat, Paths);
 
 impl Flat {
     fn add(&mut self, s: &Search, path: &Path, step: u32, best: f32) {
-        let from = self.token.len();
-        let mut at = path.node;
-        while at > 0 {
-            let node = &s.nodes[at - 1];
+        for node in s.trail(path.node) {
             self.token.push(node.token);
             self.at.push(node.step);
             self.sure.push(node.sure);
-            at = node.before;
         }
-        self.token[from..].reverse();
-        self.at[from..].reverse();
-        self.sure[from..].reverse();
         self.start.push(self.token.len() as u32);
         self.score.push(path.score);
         self.step.push(step);
@@ -71,10 +64,10 @@ fn flat(s: &Search) -> Held {
         for path in &finals {
             f.add(s, path, (d.steps.len() as u32).saturating_sub(1), finals[0].score);
         }
-        let mut fell: Vec<&(Path, u32, f32)> = d.fell.values().filter(|x| !finals.iter().any(|p| p.key() == x.0.key())).collect();
-        fell.sort_by_key(|x| (x.1, x.0.node));
-        for (path, step, best) in fell {
-            f.add(s, path, *step, *best);
+        let mut fell: Vec<&Fell> = d.fell.values().filter(|x| !finals.iter().any(|p| p.key() == x.path.key())).collect();
+        fell.sort_by_key(|x| (x.step, x.path.node));
+        for x in fell {
+            f.add(s, &x.path, x.step, x.best);
         }
     }
     let paths = Paths {

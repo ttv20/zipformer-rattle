@@ -145,6 +145,9 @@ def encoder(t, meta, g, init, users):
     adaptive(t, g, init)
     # The attention's shape, from the weights: in_proj makes heads * (2 * 32 + 4), pos makes heads * 4.
     heads = [t[f'{s}.0.pos.w'].shape[1] // 4 for s in range(stacks)]
+    for s, l in order:
+        sizes = [t[f'{s}.{l}.{k}.in_proj.w'].shape[1] / heads[s] for k in ('self_attn_weights', 'self_attn1', 'self_attn2')]
+        assert sizes == [68, 12, 12], f'the engine takes heads of 32, 4 and 12 numbers, not {sizes}'
     stream = 'decode_chunk_len' in meta
     chunk = int(meta['decode_chunk_len']) if stream else 0
     left = int(meta['left_context_len'].split(',')[0]) if stream else 0
