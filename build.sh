@@ -45,7 +45,8 @@ one() {
               # With threads. The target is WASI's only for its std, and web/zfr.js gives what that imports.
               rust zfr$kind-threads.wasm wasm32-wasip1-threads +simd128${kind:+,+relaxed-simd},+atomics,+bulk-memory src/lib.rs --crate-type cdylib \
                   -C link-arg=--max-memory=4294967296 -A warnings &
-          done; wait ;;
+          done
+          for p in $(jobs -p); do wait "$p"; done ;;
     arm) rust zfr-arm aarch64-unknown-linux-musl +neon,+dotprod src/main.rs -C linker=rust-lld ;;
     android) rust libzfr.so aarch64-linux-android +neon,+dotprod src/lib.rs --crate-type cdylib \
           -C linker="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang" -C link-arg=-Wl,-z,max-page-size=16384 ;;

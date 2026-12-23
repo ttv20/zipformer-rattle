@@ -7,6 +7,7 @@ mod encoder;
 mod engine;
 mod fbank;
 mod kern;
+mod linear;
 mod model;
 mod search;
 mod team;
@@ -122,7 +123,7 @@ fn run() -> Result<(), String> {
         }
     }
     #[cfg(feature = "calibrate")]
-    for (at, _, sums, rows) in kern::SEEN.lock().unwrap().iter() {
+    for (at, _, sums, rows) in linear::SEEN.lock().unwrap().iter() {
         let mean: Vec<u8> = sums.iter().flat_map(|v| (*v / *rows as f32).to_le_bytes()).collect();
         let folder = std::env::var("SEEN").map_err(|e| e.to_string())?;
         std::fs::write(format!("{}/{}", folder, at), &mean).map_err(|e| e.to_string())?;

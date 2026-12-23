@@ -7,6 +7,8 @@ mod encoder;
 mod fbank;
 #[path = "../src/kern.rs"]
 mod kern;
+#[path = "../src/linear.rs"]
+mod linear;
 #[path = "../src/model.rs"]
 mod model;
 #[path = "../src/team.rs"]

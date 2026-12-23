@@ -10,13 +10,14 @@
 use crate::encoder::State;
 use crate::engine::Engine;
 use crate::fbank::{BANDS, Fbank};
-use crate::kern::{self, room};
+use crate::kern::room;
+use crate::linear;
 use crate::team::Team;
 use std::sync::Arc;
 
 pub struct Parts {
     team: Arc<Team>,
-    q: Vec<kern::Q>,
+    q: Vec<linear::Q>,
     rows: Vec<f32>,
     joined: Vec<f32>,
     out: Vec<f32>,
@@ -98,8 +99,7 @@ pub unsafe extern "C" fn zfr_joiner(engine: *const Engine, parts: *mut Parts, ro
     let rows = unsafe { std::slice::from_raw_parts(rows, n * dim) };
     let decoders = unsafe { std::slice::from_raw_parts(decoders, n * dim) };
     let joined = room(&mut p.joined, n * dim);
-    joined.copy_from_slice(rows);
-    kern::zip(joined, decoders, |a, b| kern::tanh(a + b));
+    crate::search::join(rows, decoders, joined);
     let logits = unsafe { std::slice::from_raw_parts_mut(out, n * vocab) };
     let team = p.team.clone();
     team.gather(|| t.logits(&p.joined[..n * dim], masked, logits, &mut p.q, &team));

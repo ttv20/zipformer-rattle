@@ -128,6 +128,7 @@ The public English models on the Core Ultra 5, one thread, 16.7 seconds of speec
 - On the phone, a `.zfp` file opens in about 0.23 seconds on one thread, or unpacks once in 0.12 seconds.
 - The computer was not idle, so its numbers are less steady. With 8 whole recordings the phone's rate moved between 75 and 127.
 - Memory while transcribing on the phone, whole recording / live: 44 / 14 MB, and 70 MB of the model file's pages that the system may drop.
+- Whole recordings take more memory and time as they get longer, as every frame attends to all others: 2 minutes took 0.3 GB and 1.2 seconds on the computer with 4 threads, 4 minutes 0.5 GB and 7 seconds, and 10 minutes 1 GB and 35 seconds. Cut long ones at silences.
 
 ## Tests
 
@@ -137,7 +138,7 @@ RUSTC_BOOTSTRAP=1 rustc -Zcrate-attr='feature(portable_simd)' -O -C target-cpu=x
 build/dump model.zfr sound.f32 build/d && python tests/parity.py BUNDLE_FOLDER sound.f32 build/d
 ```
 
-`tests/wer.py` compares word error rates with sherpa-onnx, `tests/abi.c` tests the C interface with two threads, `python tests/detail.py model.zfr sound.f32` compares `zfr_paths` and `zfr_score` with a plain search in Python over the parts, and `tools/bench.py` measures speed.
+`tests/wer.py` compares word error rates with sherpa-onnx, `tests/abi.c` tests the C interface with two threads, `python tests/detail.py model.zfr sound.f32` compares `zfr_paths` and `zfr_score` with a plain search in Python over the parts, and `tools/bench.py` measures speed. `node --no-enable-avx-vnni --no-enable-avx-vnni-int8 tools/wasm.mjs --threads 4 model.zfr sound.f32` runs as a browser does on a processor without AVX-VNNI.
 
 The output is not bit for bit that of sherpa-onnx. Dynamic quantization turns any difference in rounding into a change of 2 to 4% in the encoder's output, and ONNX Runtime changes as much by itself when its input gets noise of 10⁻⁵. The converter also rounds the large convolutions at the input to INT8. The Rattle, AVX2, AVX-VNNI and ARM builds give the same text. WebAssembly adds in a different order, so that a word may rarely differ.
 

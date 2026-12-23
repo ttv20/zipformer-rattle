@@ -9,7 +9,7 @@
 //!     3  as one f32, for all of its places
 //!     4  not at all: the sums of the matrix's columns
 
-use crate::kern::PANEL;
+use crate::linear::PANEL;
 use crate::model::{Tensor, table, word};
 use crate::team::{Shared, Team};
 

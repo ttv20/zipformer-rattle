@@ -41,7 +41,7 @@ export class Zfr {
    * `get` fetches one of the .wasm files by its name.
    */
   static async load(model, get, threads = globalThis.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency) : 1) {
-    const memory = threads > 1 ? shared() : undefined
+    let memory = threads > 1 ? shared() : undefined
     if (!memory) threads = 1
     const helpers = []
     let next = 0
@@ -55,7 +55,11 @@ export class Zfr {
       return { module, x: exports }
     }
     let { module, x } = WebAssembly.validate(RELAXED) ? await start('zfr-relaxed.wasm') : {}
-    if (!x?.zfr_fits()) ({ module, x } = await start('zfr.wasm'))
+    if (!x?.zfr_fits()) {
+      // A memory serves one module: the first has put its data there already.
+      if (x && memory && !(memory = shared())) threads = 1
+      ;({ module, x } = await start('zfr.wasm'))
+    }
     // They have to run before the first task, as this thread waits for them without returning to its events.
     const ready = Array.from({ length: threads - 1 }, () => new Promise((resolve, reject) => {
       const helper = new Worker(new URL('./helper.js', import.meta.url), { type: 'module' })

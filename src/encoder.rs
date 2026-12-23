@@ -3,7 +3,8 @@
 //! A sequence is a slice of rows, [frames, channels]. In a stream each layer keeps what its
 //! attention and convolutions need of the past. A recording is a stream of one chunk.
 
-use crate::kern::{self, F, Fuse, Linear, W, gemm, pack_rows, room};
+use crate::linear::{self, Linear};
+use crate::kern::{self, F, Fuse, NR, W, gemm, pack_rows, room};
 use crate::model::File;
 use crate::team::{Shared, Team};
 use std::sync::Arc;
@@ -13,17 +14,17 @@ const POS: usize = 4; // of a position's query, for each head
 const VALUE: usize = 12; // of a value, for each head
 const PE: usize = 48; // of a position's encoding
 const FRAMES: usize = 48; // in a block of the feed forward modules
+const TABLE: usize = 1 << 24; // numbers of attention weights to keep, those of some 40 seconds
 
 /// The buffers that every layer uses again.
 #[derive(Default)]
 struct Work {
-    q: Vec<kern::Q>,
+    q: Vec<linear::Q>,
     a: Vec<f32>,
     b: Vec<f32>,
     c: Vec<f32>,
     pack: Vec<f32>,
-    /// [heads, frames, sources]
-    attention: Vec<f32>,
+    attention: Attention,
     start: Vec<f32>,
     team: Arc<Team>,
     desks: Vec<Desk>,
@@ -32,9 +33,53 @@ struct Work {
 /// The buffers that a thread's tasks use again.
 #[derive(Default)]
 struct Desk {
-    q: Vec<kern::Q>,
+    q: Vec<linear::Q>,
     a: Vec<f32>,
     b: Vec<f32>,
+}
+
+/// How much each frame takes of each source, in each head.
+#[derive(Default)]
+struct Attention {
+    sources: usize,
+    /// Whether `table` has the weights. Those of a long recording, which grow with the square of its length,
+    /// are made again wherever they are used.
+    kept: bool,
+    /// [frames, heads * (2 * KEY + POS)]: each frame's queries, keys and queries of positions.
+    asked: Vec<f32>,
+    /// For each head, the keys of all sources, in columns for `gemm`.
+    keys: Vec<f32>,
+    /// [heads, frames, sources]
+    table: Vec<f32>,
+}
+
+impl Attention {
+    /// The weights of `n` frames from frame `from` in head `h`: out of the table of `t` frames, or made in `room`.
+    fn rows<'a>(&'a self, layer: &Layer, near: &[f32], h: usize, from: usize, n: usize, t: usize, to: &'a mut Vec<f32>) -> &'a [f32] {
+        let s = self.sources;
+        if self.kept {
+            return &self.table[(h * t + from) * s..][..n * s];
+        }
+        let to = room(to, n * s);
+        self.make(layer, near, h, from, to);
+        to
+    }
+
+    /// Makes the weights of the frames from frame `from` in head `h`.
+    fn make(&self, layer: &Layer, near: &[f32], h: usize, from: usize, out: &mut [f32]) {
+        let (s, all, distances) = (self.sources, layer.attend.n, near.len() / (layer.heads * POS));
+        let size = s.next_multiple_of(NR) * KEY;
+        let asked = &self.asked[from * all..];
+        // SAFETY: `asked` has a row for each of `out`, and `keys` the head's sources.
+        unsafe { gemm(&asked[h * KEY..], all, out.len() / s, &self.keys[h * size..][..size], KEY, s, out.as_mut_ptr(), s) };
+        let line = &near[h * POS * distances..][..POS * distances];
+        for (i, row) in out.chunks_exact_mut(s).enumerate() {
+            let query = &asked[i * all + 2 * layer.heads * KEY + h * POS..][..POS];
+            // The newest source is as far from the end as this frame is from the start.
+            nearness(row, query, line, distances, distances - from - i - s);
+            kern::softmax(row);
+        }
+    }
 }
 
 /// The last rows of a sequence, for the next chunk.
@@ -239,14 +284,14 @@ impl Layer {
     fn run(&self, x: &mut [f32], t: usize, positions: &[f32], left: usize, past: &mut LayerPast, w: &mut Work) {
         let dim = self.dim;
         room(&mut w.start, t * dim).copy_from_slice(x);
-        let sources = self.weights(x, t, positions, left, past, w);
+        self.weights(x, t, positions, left, past, w);
         self.feed(0, x, t, w);
-        self.mix(x, t, sources, left, past, w);
-        self.attend(0, x, t, sources, left, past, w);
+        self.mix(x, t, left, past, w);
+        self.attend(0, x, t, left, past, w);
         self.convs[0].run(x, t, &mut past.convs[0], left > 0, w);
         self.feed(1, x, t, w);
         skip(x, &w.start, &self.middle);
-        self.attend(1, x, t, sources, left, past, w);
+        self.attend(1, x, t, left, past, w);
         self.convs[1].run(x, t, &mut past.convs[1], left > 0, w);
         self.feed(2, x, t, w);
         for row in x.chunks_exact_mut(dim) {
@@ -279,14 +324,14 @@ impl Layer {
         }
     }
 
-    /// Fills the attention's weights, and gives the number of frames that they are over.
-    fn weights(&self, x: &[f32], t: usize, positions: &[f32], left: usize, past: &mut LayerPast, w: &mut Work) -> usize {
+    /// Prepares the attention's weights.
+    fn weights(&self, x: &[f32], t: usize, positions: &[f32], left: usize, past: &mut LayerPast, w: &mut Work) {
         let (heads, all) = (self.heads, self.attend.n);
         let keys = heads * KEY;
-        let Work { q, a, b, c, attention, team, desks, .. } = w;
-        self.attend.run(x, t, room(a, t * all), q, team);
+        let Work { q, b, c, attention, team, .. } = w;
+        self.attend.run(x, t, room(&mut attention.asked, t * all), q, team);
         let new = room(b, t * keys);
-        for (to, from) in new.chunks_exact_mut(keys).zip(a.chunks_exact(all)) {
+        for (to, from) in new.chunks_exact_mut(keys).zip(attention.asked.chunks_exact(all)) {
             to.copy_from_slice(&from[keys..2 * keys]);
         }
         // Each frame's position relative to each source, from the oldest past to the newest frame.
@@ -301,34 +346,30 @@ impl Layer {
                 }
             }
         }
-        let distances = past.distances;
         let near = &past.near;
         past.key.with(new, keys, left, |key| {
             let s = key.len() / keys;
-            let (scores, desks) = (Shared::new(room(attention, heads * t * s)), Shared::new(desks));
-            let a = &a[..t * all];
-            team.run(heads, &|h, me| {
-                // SAFETY: each head has one task, and each thread its desk.
-                let (score, desk) = unsafe { (scores.part(h * t * s, t * s), &mut desks.part(me, 1)[0]) };
-                kern::pack_columns(&key[h * KEY..], keys, KEY, s, &mut desk.a);
-                unsafe { gemm(&a[h * KEY..], all, t, &desk.a, KEY, s, score.as_mut_ptr(), s) };
-                let line = &near[h * POS * distances..][..POS * distances];
-                for (i, row) in score.chunks_exact_mut(s).enumerate() {
-                    let query = &a[i * all + 2 * keys + h * POS..][..POS];
-                    // The newest source is as far from the end as this frame is from the start.
-                    let from = distances - i - s;
-                    nearness(row, query, line, distances, from);
-                    kern::softmax(row);
-                }
-            });
-            s
-        })
+            let size = s.next_multiple_of(NR) * KEY;
+            let packed = Shared::new(room(&mut attention.keys, self.heads * size));
+            // SAFETY: each head has one task, here and below.
+            team.run(heads, &|h, _| kern::pack_columns(&key[h * KEY..], keys, KEY, s, unsafe { packed.part(h * size, size) }));
+            attention.sources = s;
+            attention.kept = heads * t * s <= TABLE;
+        });
+        if attention.kept {
+            let size = t * attention.sources;
+            let mut table = std::mem::take(&mut attention.table);
+            let all = Shared::new(room(&mut table, heads * size));
+            team.run(heads, &|h, _| attention.make(self, near, h, 0, unsafe { all.part(h * size, size) }));
+            attention.table = table;
+        }
     }
 
     /// The gated module that shares the first head's weights.
-    fn mix(&self, x: &mut [f32], t: usize, s: usize, left: usize, past: &mut LayerPast, w: &mut Work) {
+    fn mix(&self, x: &mut [f32], t: usize, left: usize, past: &mut LayerPast, w: &mut Work) {
         let dim = self.mix_down.k;
-        let Work { q, a, b, c, pack: packed, attention, team, .. } = w;
+        let Work { q, a, b, c, pack: packed, attention, team, desks, .. } = w;
+        let s = attention.sources;
         self.mix_up.run(x, t, room(a, t * 3 * dim), q, team);
         let new = room(b, t * dim);
         for (to, from) in new.chunks_exact_mut(dim).zip(a.chunks_exact(3 * dim)) {
@@ -337,12 +378,14 @@ impl Layer {
         }
         past.mixed.with(new, dim, left, |v| kern::pack_rows(v, dim, s, dim, packed));
         let mixed = room(c, t * dim);
-        let (all, a, packed, attention) = (Shared::new(mixed), &*a, &*packed, &*attention);
-        team.run(t.div_ceil(24), &|i, _| {
+        let (all, a, packed, attention, near) = (Shared::new(mixed), &*a, &*packed, &*attention, &past.near);
+        let desks = Shared::new(desks);
+        team.run(t.div_ceil(24), &|i, me| {
             let (from, n) = (i * 24, 24.min(t - i * 24));
-            // SAFETY: each row has one task.
-            let mixed = unsafe { all.part(from * dim, n * dim) };
-            unsafe { gemm(&attention[from * s..], s, n, packed, s, dim, mixed.as_mut_ptr(), dim) };
+            // SAFETY: each row has one task, and each thread its desk.
+            let (mixed, desk) = unsafe { (all.part(from * dim, n * dim), &mut desks.part(me, 1)[0]) };
+            let rows = attention.rows(self, near, 0, from, n, t, &mut desk.a);
+            unsafe { gemm(rows, s, n, packed, s, dim, mixed.as_mut_ptr(), dim) };
             for (to, from) in mixed.chunks_exact_mut(dim).zip(a[from * 3 * dim..].chunks_exact(3 * dim)) {
                 kern::zip(to, &from[2 * dim..], |v, gate| v * gate);
             }
@@ -352,10 +395,13 @@ impl Layer {
         kern::zip(x, made, |a, b| a + b);
     }
 
-    fn attend(&self, which: usize, x: &mut [f32], t: usize, s: usize, left: usize, past: &mut LayerPast, w: &mut Work) {
+    fn attend(&self, which: usize, x: &mut [f32], t: usize, left: usize, past: &mut LayerPast, w: &mut Work) {
         let Feed { up, down } = &self.values[which];
         let dim = up.n;
         let Work { q, a, b, attention, team, desks, .. } = w;
+        let (s, near) = (attention.sources, &past.near);
+        // A long recording's weights are made for a block of frames at a time.
+        let block = if attention.kept { t } else { FRAMES };
         let new = room(a, t * dim);
         up.run(x, t, new, q, team);
         let mixed = room(b, t * dim);
@@ -363,9 +409,13 @@ impl Layer {
             let (mixed, desks, attention) = (Shared::new(mixed), Shared::new(desks), &*attention);
             team.run(self.heads, &|h, me| {
                 // SAFETY: each thread has its desk, and each head its columns of `mixed`.
-                let packed = unsafe { &mut desks.part(me, 1)[0].a };
-                kern::pack_rows(&v[h * VALUE..], dim, s, VALUE, packed);
-                unsafe { gemm(&attention[h * t * s..], s, t, packed, s, VALUE, mixed.at(h * VALUE), dim) };
+                let desk = unsafe { &mut desks.part(me, 1)[0] };
+                kern::pack_rows(&v[h * VALUE..], dim, s, VALUE, &mut desk.a);
+                for from in (0..t).step_by(block) {
+                    let n = block.min(t - from);
+                    let rows = attention.rows(self, near, h, from, n, t, &mut desk.b);
+                    unsafe { gemm(rows, s, n, &desk.a, s, VALUE, mixed.at(from * dim + h * VALUE), dim) };
+                }
             });
         });
         let made = room(a, t * self.dim);
@@ -486,7 +536,7 @@ impl Patch {
     }
 
     /// Maps `rows` patches to `n` numbers each.
-    fn apply(&self, patches: &[f32], rows: usize, out: &mut [f32], q: &mut Vec<kern::Q>, team: &Team) {
+    fn apply(&self, patches: &[f32], rows: usize, out: &mut [f32], q: &mut Vec<linear::Q>, team: &Team) {
         assert!(out.len() >= rows * self.n);
         match &self.weights {
             Weights::Small(linear) => linear.run(patches, rows, out, q, team),
@@ -669,7 +719,8 @@ impl Mode {
 #[derive(Default)]
 pub struct State {
     embed: Past,
-    layers: Vec<LayerPast>,
+    /// For each stack, those of its layers.
+    layers: Vec<Vec<LayerPast>>,
     work: Work,
     x: Vec<f32>,
     small: Vec<f32>,
@@ -729,14 +780,13 @@ impl Encoder {
         }
         let t = self.embed.run(features, t, embed, streams, work, x);
         if layers.is_empty() {
-            layers.resize(self.stacks.iter().map(|s| s.layers.len()).sum(), LayerPast::default());
+            *layers = self.stacks.iter().map(|s| vec![LayerPast::default(); s.layers.len()]).collect();
         }
-        let mut pasts = layers.iter_mut();
         let mut dim = self.embed.out.n;
         // The widest stack's channels, each from the last stack that has it.
         let full = mode.out.k;
         let mut joined = vec![0f32; t * full];
-        for (i, stack) in self.stacks.iter().enumerate() {
+        for ((i, stack), pasts) in self.stacks.iter().enumerate().zip(layers) {
             let wide = stack.layers[0].dim;
             if wide != dim {
                 let mut fit = vec![0f32; t * wide];
@@ -751,14 +801,12 @@ impl Encoder {
             let shrunk = stack.factor > 1;
             let n = if shrunk { shrink(x, t, dim, &stack.down, small) } else { t };
             let y = if shrunk { &mut small[..n * dim] } else { &mut x[..n * dim] };
-            let known = layers_past(&pasts, dim_keys(stack));
+            let known = pasts[0].key.0.len() / (stack.layers[0].heads * KEY);
             let sources = known.min(left) + n;
-            let same = pasts.as_slice().first().is_some_and(|p| p.distances == sources + n - 1);
+            let same = pasts[0].distances == sources + n - 1;
             let table = if same { Vec::new() } else { positions(sources, n) };
-            for layer in &stack.layers {
-                if let Some(past) = pasts.next() {
-                    layer.run(y, n, &table, left, past, work);
-                }
+            for (layer, past) in stack.layers.iter().zip(pasts) {
+                layer.run(y, n, &table, left, past, work);
             }
             if shrunk {
                 for (y, to) in x[..t * dim].chunks_exact_mut(dim).enumerate() {
@@ -778,17 +826,5 @@ impl Encoder {
         let mut out = vec![0f32; t * mode.out.n];
         mode.out.run(small, t, &mut out, &mut work.q, &work.team);
         out
-    }
-}
-
-fn dim_keys(stack: &Stack) -> usize {
-    stack.layers[0].heads * KEY
-}
-
-/// How many past frames the next layer has.
-fn layers_past(pasts: &std::slice::IterMut<'_, LayerPast>, keys: usize) -> usize {
-    match pasts.as_slice().first() {
-        Some(p) => p.key.0.len() / keys,
-        None => 0,
     }
 }

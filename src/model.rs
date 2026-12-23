@@ -1,6 +1,6 @@
 //! Reads the flat file that tools/convert.py writes. The matrices stay in it, and run from there.
 
-use crate::kern::{self, Linear, PANEL};
+use crate::linear::{self, Linear, PANEL};
 use crate::unpack::unpack;
 use std::sync::Arc;
 
@@ -48,7 +48,7 @@ impl Bytes {
         // POSIX_FADV_WILLNEED reads all of it at once, where a page at a time would ask for small parts.
         unsafe { posix_fadvise(file.as_raw_fd(), 0, 0, 3) };
         // PROT_READ, with PROT_WRITE only if `File::new` changes the pages, as each then becomes a copy.
-        let access = if kern::GROUP == 4 { 1 } else { 3 };
+        let access = if linear::GROUP == 4 { 1 } else { 3 };
         // MAP_PRIVATE | MAP_POPULATE, so that the first words don't wait for the disk.
         let at = unsafe { mmap(std::ptr::null_mut(), size, access, 0x8002, file.as_raw_fd(), 0) };
         if at as isize == -1 {
@@ -155,7 +155,7 @@ impl File {
         let tensors = table(bytes.all())?;
         for t in tensors.iter().filter(|t| t.kind == 1) {
             // SAFETY: the matrix is inside the file, which nobody else has yet.
-            kern::regroup(unsafe { std::slice::from_raw_parts_mut(bytes.at.add(t.at).cast(), t.size) });
+            linear::regroup(unsafe { std::slice::from_raw_parts_mut(bytes.at.add(t.at).cast(), t.size) });
         }
         Ok(File { data: Arc::new(bytes), tensors })
     }

@@ -7,8 +7,8 @@
 
 use crate::Handle;
 use crate::engine::Engine;
-use crate::kern::{self, room};
-use crate::search::{Path, Search, Transducer, log_add, log_sum};
+use crate::kern::room;
+use crate::search::{Path, Search, Transducer, join, log_add, log_sum};
 
 /// `Flat`'s arrays, as `zfr_paths` in zfr.h.
 #[repr(C)]
@@ -123,8 +123,7 @@ impl Transducer {
             let masked = step > 0 && d.steps[step - 1] == row;
             let joined = room(&mut s.joined, n * dim);
             for (at, to) in outputs.iter().zip(joined.chunks_exact_mut(dim)) {
-                to.copy_from_slice(&d.rows[row as usize * dim..][..dim]);
-                kern::zip(to, &s.outputs[*at..at + dim], |a, b| kern::tanh(a + b));
+                join(&d.rows[row as usize * dim..][..dim], &s.outputs[*at..at + dim], to);
             }
             let logits = room(&mut s.logits, n * vocab);
             self.logits(joined, masked, logits, &mut s.q, &s.team);

@@ -2,7 +2,8 @@
 //! at most one token for each frame.
 #![allow(dead_code)] // Only the library reads `Detail`.
 
-use crate::kern::{self, F, Linear, W, room};
+use crate::linear::{self, Linear};
+use crate::kern::{self, F, W, room};
 use crate::model::File;
 use crate::team::Team;
 use std::collections::HashMap;
@@ -88,8 +89,14 @@ pub struct Search {
     frame: u32,
     pub(crate) joined: Vec<f32>,
     pub(crate) logits: Vec<f32>,
-    pub(crate) q: Vec<kern::Q>,
+    pub(crate) q: Vec<linear::Q>,
     pub(crate) team: Arc<Team>,
+}
+
+/// What the joiner takes: tanh(row + the decoder's output).
+pub(crate) fn join(row: &[f32], output: &[f32], to: &mut [f32]) {
+    to.copy_from_slice(row);
+    kern::zip(to, output, |a, b| kern::tanh(a + b));
 }
 
 /// log(e^a + e^b)
@@ -176,7 +183,7 @@ impl Transducer {
     }
 
     /// Appends the decoder's output for two tokens, where a token below 0 stands for none.
-    pub(crate) fn decode(&self, last: [i32; 2], out: &mut Vec<f32>, q: &mut Vec<kern::Q>) {
+    pub(crate) fn decode(&self, last: [i32; 2], out: &mut Vec<f32>, q: &mut Vec<linear::Q>) {
         let dim = self.decoder.k;
         let mut x = vec![0f32; dim];
         for (t, token) in last.iter().enumerate() {
@@ -210,7 +217,7 @@ impl Transducer {
     }
 
     /// The logits for pairs of a row and a decoder's output, whose tanh(sum) are in `joined`.
-    pub(crate) fn logits(&self, joined: &[f32], masked: bool, out: &mut [f32], q: &mut Vec<kern::Q>, team: &Team) {
+    pub(crate) fn logits(&self, joined: &[f32], masked: bool, out: &mut [f32], q: &mut Vec<linear::Q>, team: &Team) {
         self.joiner.run(joined, joined.len() / self.joiner.k, out, q, team);
         if let (true, Some(e)) = (masked, &self.extra) {
             for line in out.chunks_exact_mut(self.joiner.n) {
@@ -253,9 +260,7 @@ impl Transducer {
         room(&mut s.joined, n * dim);
         for p in 0..n {
             let at = self.output(s.paths[p].last, s);
-            let to = &mut s.joined[p * dim..][..dim];
-            to.copy_from_slice(row);
-            kern::zip(to, &s.outputs[at..at + dim], |a, b| kern::tanh(a + b));
+            join(row, &s.outputs[at..at + dim], &mut s.joined[p * dim..][..dim]);
         }
         let logits = room(&mut s.logits, n * vocab);
         self.logits(&s.joined[..n * dim], masked, logits, &mut s.q, &s.team);

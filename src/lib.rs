@@ -16,6 +16,7 @@ mod encoder;
 mod engine;
 mod fbank;
 mod kern;
+mod linear;
 mod model;
 mod parts;
 mod search;
@@ -34,7 +35,7 @@ pub struct Handle {
 #[cfg(target_arch = "wasm32")]
 #[unsafe(no_mangle)]
 pub extern "C" fn zfr_fits() -> bool {
-    kern::fits()
+    linear::fits()
 }
 
 /// Room for `size` bytes at a multiple of 4. `zfr_free` takes it back, or `zfr_load`.
