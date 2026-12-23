@@ -4,6 +4,7 @@
 //! Transcribes WAV files at 16 kHz, or raw little-endian f32 samples in files that end in .f32.
 #![cfg_attr(target_feature = "fp16", feature(f16, stdarch_neon_f16))]
 
+mod coder;
 mod encoder;
 mod engine;
 mod fbank;

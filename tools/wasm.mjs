@@ -2,23 +2,10 @@
 // --gpu needs Dawn for node, which is the package `webgpu`, or a folder with it in WEBGPU.
 import { openAsBlob } from 'node:fs'
 import { readFile } from 'node:fs/promises'
-import * as node from 'node:worker_threads'
+import './worker.mjs'
 import { Zfr } from '../web/zfr.js'
 const args = process.argv.slice(2), take = (name, n) => { const i = args.indexOf(name); return i < 0 ? [] : args.splice(i, n) }
 const plain = take('--plain', 1).length, live = take('--live', 1).length > 0, onGpu = take('--gpu', 1).length, repeat = +(take('--repeat', 2)[1] ?? 1), threads = +(take('--threads', 2)[1] ?? 1), base = take('--base', 2)[1], [model, ...sounds] = args
-// A browser's Worker, out of node's.
-globalThis.Worker = class {
-  constructor(url) {
-    this.worker = new node.Worker(`const { parentPort } = require('node:worker_threads')
-      globalThis.self = { postMessage: m => parentPort.postMessage(m) }
-      const loaded = import(${JSON.stringify(url.href)})
-      parentPort.on('message', async data => { await loaded; self.onmessage({ data }) })`, { eval: true })
-  }
-  set onmessage(f) { this.worker.on('message', data => f({ data })) }
-  set onerror(f) { this.worker.on('error', f) }
-  postMessage(m) { this.worker.postMessage(m) }
-  terminate() { this.worker.terminate() }
-}
 let used
 const get = name => readFile(new URL('../build/' + (used = plain ? name.replace('-relaxed', '') : name), import.meta.url))
 const loading = performance.now()

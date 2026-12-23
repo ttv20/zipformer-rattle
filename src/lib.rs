@@ -12,6 +12,7 @@
 //! `detail.rs` adds what the search saw besides the text, and `parts.rs` the parts for a search of one's own.
 #![cfg_attr(target_feature = "fp16", feature(f16, stdarch_neon_f16))]
 
+mod coder;
 mod detail;
 mod encoder;
 mod engine;
@@ -55,7 +56,6 @@ pub unsafe extern "C" fn zfr_free(at: *mut u8, size: usize) {
 /// # Safety
 /// `at` is from `zfr_alloc(size)`. The engine runs from it, and gives it back at its end. `threads` help to
 /// unpack a small file, whose bytes go back at once.
-///
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zfr_load(at: *mut u8, size: usize, threads: usize) -> *mut Engine {
     handle(Engine::new(unsafe { bytes(at, size) }, threads))

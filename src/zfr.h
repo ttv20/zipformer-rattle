@@ -14,6 +14,7 @@ zfr_engine *zfr_open(const char *path, size_t threads); // runs from the file, w
 bool zfr_unpack(const char *small, const char *path); // writes the file to open, out of a small one
 bool zfr_unpack_over(const char *small, const char *base, const char *path); // for a small file that was made over another model
 zfr_engine *zfr_load(uint8_t *model, size_t size, size_t threads); // the same from memory: takes back what zfr_alloc gave
+zfr_engine *zfr_load_over(uint8_t *base, size_t length, uint8_t *small, size_t size, size_t threads); // a small file that was made over `base`: takes back both
 float zfr_tail(const zfr_engine *, bool live);     // the silence, in seconds, to push before zfr_finish
 zfr_handle *zfr_stream(const zfr_engine *, size_t beam, size_t threads, bool live); // threads share this stream's work
 void zfr_push(const zfr_engine *, zfr_handle *, const float *samples, size_t count);

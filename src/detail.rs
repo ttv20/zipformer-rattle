@@ -2,6 +2,7 @@
 //! token, and how well given texts fit a part of the sound. The caller asks before the first sound:
 //!
 //!     zfr_detail(stream, gap)                 then zfr_push and zfr_finish, as always
+//!     zfr_distinct(stream)                    with it or without: more alternatives, by a beam of different texts
 //!     paths = zfr_paths(stream)               flat arrays, described in zfr.h
 //!     zfr_score(engine, stream, from, to, a, b, tokens, counts, n, out)
 

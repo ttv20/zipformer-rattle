@@ -1,5 +1,6 @@
 //! Reads the flat file that tools/convert.py writes. The matrices stay in it, and run from there.
 
+use crate::coder::{intact, part, word};
 use crate::kern::{Number, Real};
 use crate::linear::{self, Linear, PANEL};
 use crate::unpack::unpack;
@@ -123,35 +124,6 @@ pub struct File {
     tensors: Vec<Tensor>,
 }
 
-pub fn word(d: &[u8], at: usize) -> usize {
-    u32::from_le_bytes([d[at], d[at + 1], d[at + 2], d[at + 3]]) as usize
-}
-
-/// Whether what decides how a file is read is as it was written, by the last 12 bytes: b"SUM1", u32 how many
-/// bytes from the start that is, and u32 their Adler-32. Older files don't have them.
-fn intact(d: &[u8]) -> bool {
-    let end = d.len().saturating_sub(12);
-    if !d[end..].starts_with(b"SUM1") {
-        return true;
-    }
-    word(d, end + 8) == adler(&d[..word(d, end + 4).min(end)]) as usize
-}
-
-/// The Adler-32 of some bytes.
-pub fn adler(d: &[u8]) -> u32 {
-    let (mut a, mut b) = (1u32, 0u32);
-    // As many as fit in 32 bits.
-    for part in d.chunks(5552) {
-        for v in part {
-            a += *v as u32;
-            b += a;
-        }
-        a %= 65521;
-        b %= 65521;
-    }
-    b << 16 | a
-}
-
 /// What a file has, by the table at its start.
 pub fn table(data: &[u8]) -> Result<Vec<Tensor>, String> {
     if data.len() < 8 || &data[..4] != b"ZFR2" {
@@ -162,25 +134,31 @@ pub fn table(data: &[u8]) -> Result<Vec<Tensor>, String> {
     if data.len() < 1 << 20 {
         return Err("the model is cut short".to_string());
     }
+    let cut = || "the model is cut short".to_string();
     let mut at = 8;
+    let mut take = |n: usize| {
+        at += n;
+        part(data, at - n, n).ok_or_else(cut)
+    };
     let mut tensors = Vec::new();
     for _ in 0..count {
-        let n = data[at] as usize;
-        let name = String::from_utf8_lossy(&data[at + 1..at + 1 + n]).to_string();
-        at += 1 + n;
-        let (kind, rank) = (data[at], data[at + 1] as usize);
-        let dims: Vec<usize> = (0..rank).map(|i| word(data, at + 2 + 4 * i)).collect();
-        at += 2 + 4 * rank;
-        let start = word(data, at);
-        at += 8;
-        let size = match kind {
-            1 => dims[0].next_multiple_of(4) * dims[1].next_multiple_of(PANEL),
-            2 => dims.iter().product::<usize>(),
-            _ => dims.iter().product::<usize>() * 4,
-        };
-        if start + size > data.len() {
-            return Err("the model is cut short".to_string());
+        let n = take(1)?[0] as usize;
+        let name = String::from_utf8_lossy(take(n)?).to_string();
+        let about = take(2)?;
+        let (kind, rank) = (about[0], about[1] as usize);
+        let sizes = take(4 * rank)?;
+        let dims: Vec<usize> = (0..rank).map(|i| word(sizes, 4 * i)).collect();
+        let start = word(take(8)?, 0);
+        // The kernels take a matrix's size from here.
+        if (kind == 1 || name.ends_with(".w")) && (kind, rank) != (1, 2) || dims.contains(&0) {
+            return Err("the model is damaged".to_string());
         }
+        let size = if kind == 1 {
+            dims[0].next_multiple_of(4).checked_mul(dims[1].next_multiple_of(PANEL))
+        } else {
+            dims.iter().try_fold(if kind == 2 { 1 } else { 4 }, |all: usize, n| all.checked_mul(*n))
+        };
+        let size = size.filter(|size| part(data, start, *size).is_some()).ok_or_else(cut)?;
         tensors.push(Tensor { name, dims, kind, at: start, size });
     }
     Ok(tensors)
@@ -244,5 +222,9 @@ pub fn unpacked(from: &str, base: Option<&str>, to: &str) -> Result<(), String> 
     table(all.all())?;
     // Under another name until it is whole.
     let part = format!("{}.part", to);
-    std::fs::write(part.as_str(), all.all()).and_then(|_| std::fs::rename(part.as_str(), to)).map_err(|e| format!("{}: {}", to, e))
+    std::fs::write(part.as_str(), all.all()).and_then(|_| std::fs::rename(part.as_str(), to)).map_err(|e| {
+        // What there is of it takes the room that was missing.
+        let _ = std::fs::remove_file(part.as_str());
+        format!("{}: {}", to, e)
+    })
 }

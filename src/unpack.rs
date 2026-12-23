@@ -12,83 +12,38 @@
 //!        u32 Adler-32 of the base's sums for it, i16 lowest code, u8 tables - 1, and for each table u8 which
 //!        code of the base it is for, u8 its first code, u8 how many, u16 how often each comes in 4096; then
 //!        the chunks as above. What pads the last one is from the first table.
-//! and at the end the 12 bytes that `model::intact` reads, here for all that is before them.
+//! and at the end the 12 bytes that `coder::intact` reads, here for all that is before them.
 
+use crate::coder::{CHUNK, START, adler, decode, float16, half, part, shares, word};
 use crate::linear::PANEL;
-use crate::model::{Tensor, adler, table, word};
+use crate::model::{Tensor, table};
 use crate::team::{Shared, Team};
-
-/// The codes that one part of the stream holds, for the threads to share.
-const CHUNK: usize = 1 << 16;
-/// The states that take turns, so that the processor works on all of them at once.
-const LANES: usize = 8;
-
-fn half(d: &[u8], at: usize) -> u32 {
-    u16::from_le_bytes([d[at], d[at + 1]]) as u32
-}
 
 fn float(d: &[u8], at: usize) -> f32 {
     f32::from_bits(word(d, at) as u32)
 }
 
-/// A range coder with tables (rANS). `of` tells which table a place takes. Gives `put` each code's place and number.
-#[inline(always)]
-fn decode(d: &[u8], codes: &[u32], n: usize, of: impl Fn(usize) -> usize, mut put: impl FnMut(usize, u32)) {
-    let mut x = [0u32; LANES];
-    for (i, x) in x.iter_mut().enumerate() {
-        *x = word(d, 4 * i) as u32;
-    }
-    let mut at = 4 * LANES;
-    let mut i = 0;
-    while i < n {
-        for (lane, x) in x.iter_mut().enumerate() {
-            let table = if i + lane < n { of(i + lane) } else { 0 };
-            let e = codes[table * 4096 + (*x & 4095) as usize];
-            let next = ((e >> 12) & 4095).wrapping_mul(*x >> 12).wrapping_add(e & 4095);
-            if i + lane < n {
-                put(i + lane, e >> 24);
-            }
-            // A file that was cut gives wrong numbers here, and its size gave it away before.
-            *x = if next < 1 << 16 && at + 2 <= d.len() {
-                at += 2;
-                next << 16 | half(d, at - 2)
-            } else {
-                next
-            };
-        }
-        i += LANES;
-    }
-}
-
-/// Appends the table of one distribution, of codes from `first`, and gives where its numbers end. They start at `at`.
-fn shares(d: &[u8], at: usize, first: usize, count: usize, all: &mut Vec<u32>) -> usize {
-    for code in 0..count {
-        let often = half(d, at + 2 * code);
-        all.extend((0..often).map(|i| ((first + code) as u32) << 24 | often << 12 | i));
-    }
-    at + 2 * count
-}
-
 /// `base` is the model that a file with codes of kind 5 was made from, as a .zfr file.
 pub fn unpack(d: &[u8], base: Option<&[u8]>, threads: usize) -> Result<Vec<u8>, String> {
     let cut = || "the model is cut short".to_string();
-    if d.len() < 1 << 16 {
-        return Err(cut());
-    }
-    let (head, size) = (word(d, 4), word(d, 8));
-    if 16 + head > d.len() || head > size {
+    let number = |d: &[u8], at: usize| part(d, at, 4).map(|d| word(d, 0)).ok_or_else(cut);
+    let (head, size) = (number(d, 4)?, number(d, 8)?);
+    let start = part(d, 16, head).ok_or_else(cut)?;
+    // A damaged file could ask for any size.
+    if head > size || size / 64 > d.len() {
         return Err(cut());
     }
     let mut out = vec![0u8; size];
-    out[..head].copy_from_slice(&d[16..16 + head]);
+    out[..head].copy_from_slice(start);
     let tensors = table(&out)?;
+    let matrix = |sums: &Tensor| {
+        let name = sums.name.strip_suffix("sums")?;
+        tensors.iter().find(|m| m.kind == 1 && m.name.strip_suffix("w") == Some(name) && sums.size == 4 * m.dims[1].next_multiple_of(PANEL))
+    };
     let mut parts: Vec<(&Tensor, u8, &[u8])> = Vec::new();
     for (i, t) in tensors.iter().enumerate() {
-        let at = 16 + head + 9 * i;
-        if at + 9 > d.len() || word(d, at + 1) + word(d, at + 5) > d.len() {
-            return Err(cut());
-        }
-        parts.push((t, d[at], &d[word(d, at + 1)..][..word(d, at + 5)]));
+        let about = part(d, 16 + head + 9 * i, 9).ok_or_else(cut)?;
+        parts.push((t, about[0], part(d, word(about, 1), word(about, 5)).ok_or_else(cut)?));
     }
     let known = base.map_or(Ok(Vec::new()), table)?;
     // For each tensor that has codes: each code's share of 4096, by table, and the table for each code of the base,
@@ -98,18 +53,16 @@ pub fn unpack(d: &[u8], base: Option<&[u8]>, threads: usize) -> Result<Vec<u8>, 
     for (i, (t, how, from)) in parts.iter().enumerate() {
         let to = &mut out[t.at..t.at + t.size];
         match how {
-            0 => to.copy_from_slice(from),
-            1 => {
+            0 if from.len() == t.size => to.copy_from_slice(from),
+            1 if 2 * from.len() == t.size => {
                 for (to, i) in to.chunks_exact_mut(4).zip((0..from.len()).step_by(2)) {
-                    let h = half(from, i);
-                    let v = f32::from_bits((h & 0x7FFF) << 13) * f32::from_bits(0x7780_0000);
-                    to.copy_from_slice(&(if h >> 15 == 1 { -v } else { v }).to_le_bytes());
+                    to.copy_from_slice(&float16(half(from, i)).to_le_bytes());
                 }
             }
-            2 | 5 => {
+            2 | 5 if from.len() >= 8 => {
                 let (mut all, mut which, mut other): (Vec<u32>, [u8; 256], &[u8]) = (Vec::new(), [0; 256], &[]);
                 let sizes = if *how == 2 {
-                    shares(from, 8, 0, half(from, 6) as usize, &mut all)
+                    shares(from, 8, 0, half(from, 6) as usize, &mut all).ok_or_else(cut)?
                 } else {
                     let of = |name: &str| known.iter().find(|b| b.name == name).map(|b| &base.unwrap()[b.at..b.at + b.size]);
                     let sums = t.name.strip_suffix("w").and_then(|name| of(&format!("{}sums", name)));
@@ -119,26 +72,25 @@ pub fn unpack(d: &[u8], base: Option<&[u8]>, threads: usize) -> Result<Vec<u8>, 
                     };
                     let mut at = 7;
                     for table in 0..=from[6] {
-                        which[from[at] as usize] = table;
-                        at = shares(from, at + 3, from[at + 1] as usize, from[at + 2] as usize, &mut all);
+                        let about = part(from, at, 3).ok_or_else(cut)?;
+                        which[about[0] as usize] = table;
+                        at = shares(from, at + 3, about[1] as usize, about[2] as usize, &mut all).ok_or_else(cut)?;
                     }
                     at
                 };
-                if all.len() != 4096 * if *how == 5 { 1 + from[6] as usize } else { 1 } {
-                    return Err(cut());
-                }
                 let n = if t.kind == 1 { t.size } else { t.size / 4 };
                 let chunks = n.div_ceil(CHUNK);
-                let mut at = sizes + 4 * chunks;
+                let mut next = sizes + 4 * chunks;
                 for chunk in 0..chunks {
-                    let size = word(from, sizes + 4 * chunk);
-                    tasks.push((i, chunk, codes.len(), &from[at..at + size]));
-                    at += size;
+                    let size = number(from, sizes + 4 * chunk)?;
+                    tasks.push((i, chunk, codes.len(), part(from, next, size).filter(|d| d.len() >= START).ok_or_else(cut)?));
+                    next += size;
                 }
                 codes.push((all, which, other));
             }
-            3 => to.chunks_exact_mut(4).for_each(|v| v.copy_from_slice(from)),
-            _ => {}
+            3 if from.len() == 4 => to.chunks_exact_mut(4).for_each(|v| v.copy_from_slice(from)),
+            4 if matrix(t).is_some() => {}
+            _ => return Err("the model is damaged, or newer than this engine".to_string()),
         }
     }
     let image = Shared::new(&mut out);
@@ -146,7 +98,7 @@ pub fn unpack(d: &[u8], base: Option<&[u8]>, threads: usize) -> Result<Vec<u8>, 
     team.gather(|| {
         team.run(tasks.len(), &|task, _| {
             let (i, chunk, table, data) = tasks[task];
-            let (t, how, from) = parts[i];
+            let (t, _, from) = parts[i];
             let low = half(from, 4) as i16 as i32;
             let first = chunk * CHUNK;
             let (codes, which, other) = &codes[table];
@@ -155,11 +107,11 @@ pub fn unpack(d: &[u8], base: Option<&[u8]>, threads: usize) -> Result<Vec<u8>, 
                 let to = unsafe { image.part(t.at + first, CHUNK.min(t.size - first)) };
                 let n = to.len();
                 let put = |i: usize, code: u32| to[i] = (code as i32 + low) as u8;
-                if how == 5 {
+                if other.is_empty() {
+                    decode(data, codes, n, |_| 0, put);
+                } else {
                     let other = &other[first..][..n];
                     decode(data, codes, n, |i| which[other[i] as usize] as usize, put);
-                } else {
-                    decode(data, codes, n, |_| 0, put);
                 }
             } else {
                 let to = unsafe { image.part(t.at + 4 * first, (4 * CHUNK).min(t.size - 4 * first)) };
@@ -169,8 +121,7 @@ pub fn unpack(d: &[u8], base: Option<&[u8]>, threads: usize) -> Result<Vec<u8>, 
         });
         team.run(parts.len(), &|i, _| {
             let (t, how, _) = parts[i];
-            let matrix = t.name.strip_suffix("sums").and_then(|name| tensors.iter().find(|m| m.name.strip_suffix("w") == Some(name)));
-            if let (4, Some(m)) = (how, matrix) {
+            if let (4, Some(m)) = (how, matrix(t)) {
                 // SAFETY: the matrix is whole by now, and these sums have one task.
                 let (w, to) = unsafe { (&*image.part(m.at, m.size), image.part(t.at, t.size)) };
                 let panels = t.size / (4 * PANEL);

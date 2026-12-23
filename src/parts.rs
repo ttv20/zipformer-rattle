@@ -9,7 +9,7 @@
 
 use crate::encoder::State;
 use crate::engine::Engine;
-use crate::fbank::{BANDS, Fbank};
+use crate::fbank::Fbank;
 use crate::kern::room;
 use crate::linear;
 use crate::team::Team;
@@ -54,11 +54,13 @@ pub unsafe extern "C" fn zfr_encode(engine: *const Engine, parts: *mut Parts, sa
     let samples = unsafe { std::slice::from_raw_parts(samples, count) };
     let to = Fbank::count(count, true);
     let mut features = Vec::new();
-    e.fbank.run(samples, 0, 0, to, &mut features, &p.team);
     let mode = &e.encoder.modes[e.mode(false)];
     let mut state = State::new(p.team.clone());
     let team = p.team.clone();
-    p.rows = team.gather(|| e.encoder.run(&features, features.len() / BANDS, mode, &mut state));
+    p.rows = team.gather(|| {
+        e.fbank.run(samples, 0, 0, to, &mut features, &team);
+        e.encoder.run(&features, to, mode, &mut state)
+    });
     unsafe { *n = p.rows.len() / e.transducer.joiner.k };
     p.rows.as_ptr()
 }

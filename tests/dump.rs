@@ -1,6 +1,8 @@
 //! dump MODEL.zfr SOUND.f32 OUT [FEATURES]: writes OUT.fbank and OUT.enc, for tests/parity.py. MODE=1 picks
 //! the second of the file's modes.
 #![allow(dead_code)]
+#[path = "../src/coder.rs"]
+mod coder;
 #[path = "../src/encoder.rs"]
 mod encoder;
 #[path = "../src/fbank.rs"]
@@ -30,7 +32,7 @@ fn main() {
     let x = floats(&a[2]);
     let e = encoder::Encoder::new(&model::File::new(model::Bytes::open(&a[1]).unwrap(), 1).unwrap());
     let mut features = Vec::new();
-    fbank::Fbank::new().run(&x, 0, 0, fbank::Fbank::count(x.len(), true), &mut features, &team::Team::new(1));
+    fbank::Fbank::new(7600.0).run(&x, 0, 0, fbank::Fbank::count(x.len(), true), &mut features, &team::Team::new(1));
     if let Some(path) = a.get(4) {
         features = floats(path);
     }

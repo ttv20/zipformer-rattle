@@ -51,7 +51,7 @@ INT8 ONNX exports of icefall's Zipformer2 transducers with the "66M" layer sizes
 - **More alternatives:** `zfr_distinct` keeps the beam full of different texts, where the usual search may have fewer once it merges those that are equal. The text may then differ from that of a plain `zfr_stream`.
 - **A search of your own:** `zfr_encode`, `zfr_decoder` and `zfr_joiner` run the parts of the model one at a time.
 - **Browser:** `web/zfr.js` picks the right `.wasm` file. Run it in a worker. On a page with `crossOriginIsolated` it uses up to 4 threads, and otherwise one. Tested in Chromium and node, and not yet in Safari.
-- **A GPU in the browser:** `web/gpu.js` runs the encoder of whole recordings of up to 40 seconds with WebGPU. `Gpu.load` compares it with the processor on ten seconds of sound, and gives nothing if it is slower or inexact there. Loading takes one to three seconds, in which the engine can already transcribe on the processor. Live streams stay there, since their chunks are too small to gain.
+- **A GPU in the browser:** `web/gpu.js` runs the encoder of whole recordings of up to 40 seconds with WebGPU. `Gpu.load` compares it with the processor on ten seconds of sound, and gives nothing if it is slower or inexact there. Loading takes one to three seconds, in which the engine can already transcribe on the processor. Live streams stay there, since their chunks are too small to gain. Measured in node with Dawn on an Intel GPU, and in Chromium only with a GPU in software.
 - **Threads for one stream:** `--threads N`, or `threads` of `zfr_stream`. The text is the same with any number.
 
 ```python
@@ -70,6 +70,10 @@ const gpu = await Gpu.load(engine) // undefined if it wouldn't help
 const whole = engine.stream()
 whole.push(samples); await whole.finish(gpu); console.log(whole.text); whole.end()
 ```
+
+## Who speaks when
+
+[diarization-rust](https://github.com/ttv20/diarization-rust) is a second engine over the same kernels: sound in, spans with their speakers out.
 
 ## Model files
 
@@ -98,7 +102,7 @@ What that costs, as word error rates of a 66M Hebrew model on 9 hours of speech 
 
 The step for each layer was tuned on that model. On the public English models I only checked that the small files work.
 
-**A second model of the same family.** Two models that were trained from the same weights have the same codes in most places, so that whoever has one of them needs little more for the other. `tools/over.py` makes such a file. The Hebrew dictation model goes from 29.1 MB to 11.4 MB over the general one, without any loss: both files unpack to the same bytes.
+**A second model of the same family.** Two models that were trained from the same weights have the same codes in most places, so that whoever has one of them needs little more for the other. `tools/over.py` makes such a file. The Hebrew dictation model goes from 29.1 MB to 9.4 MB over the general one, without any loss: both files unpack to the same bytes.
 
 ```sh
 python tools/over.py base.zfr model.zfp small.zfp                # base.zfr is what the other model's .zfp unpacks to

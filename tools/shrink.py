@@ -154,6 +154,19 @@ def keep(job):
     return 1, v.astype('f2').tobytes()
 
 
+def write(path, head, kept, size):
+    """The small file of `head`, and of each tensor how it is kept and its bytes. `size` is what it had before."""
+    at = len(head) + 9 * len(kept)
+    out = bytearray(head)
+    for how, data in kept:
+        out += struct.pack('<BII', how, at, len(data))
+        at += len(data)
+    out += b''.join(data for _, data in kept)
+    out += checksum(out)
+    Path(path).write_bytes(out)
+    print(path, len(out), 'bytes, from', size)
+
+
 def main():
     a = argparse.ArgumentParser()
     a.add_argument('model')
@@ -174,15 +187,7 @@ def main():
             matrix(t, name, codes, step, t[name + '.b'][:codes.shape[1]])
         head, size, parts = pack(t)
         kept = pool.map(keep, [(k, v, t.get(k)[:t[k[:-1] + 'w'].shape[1]] if k.endswith('.s') else None) for k, _, v in parts], chunksize=8)
-    at = 16 + len(head) + 9 * len(kept)
-    out = bytearray(struct.pack('<4sIQ', b'ZFP1', len(head), size) + head)
-    for how, data in kept:
-        out += struct.pack('<BII', how, at, len(data))
-        at += len(data)
-    out += b''.join(data for _, data in kept)
-    out += checksum(out)
-    Path(a.out).write_bytes(out)
-    print(a.out, len(out), 'bytes, from', size)
+    write(a.out, struct.pack('<4sIQ', b'ZFP1', len(head), size) + head, kept, size)
 
 
 if __name__ == '__main__':

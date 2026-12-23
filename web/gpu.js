@@ -3,7 +3,7 @@
 //   const gpu = await Gpu.load(engine)   // undefined if there is none, or if it is slower than the processor or inexact
 //   const stream = engine.stream(6); stream.push(samples); await stream.finish(gpu); stream.text; stream.end()
 //
-// It takes the weights from the engine's memory, and 140 MB or more of the GPU's. Loading takes a second or two, mostly
+// It takes the weights from the engine's memory, and 140 MB or more of the GPU's. Loading takes one to three seconds, mostly
 // without holding up this thread, so that the engine can already transcribe meanwhile.
 
 const LONGEST = 2048 // frames of 20 ms. The attention's weights grow with the square of the length.
@@ -25,12 +25,12 @@ fn wide_tanh(x: vec4f) -> vec4f { return tanh(clamp(x, vec4f(-20), vec4f(20))); 
 function shaders(H) {
   const all = []
   // INT8 matrix products. Each invocation makes 4 rows of 8 columns. They differ in what they do with the result `v`,
-  // [row][4 columns], where `at` is its place.
-  const product = (name, columns, extra, write, out = H) => {
+  // [row][4 columns], where `at` is its place. The columns are neighbors, or with `apart` one of each part of the row.
+  const product = (name, columns, extra, write, { out = H, apart = false } = {}) => {
     const each = f => cat(4, r => cat(columns, c => f(r, c)))
     all.push([name, ['K', 'N', 'T'], [['x', 'r', 'u32'], ['w', 'u'], ['by', 'r', 'vec4f'], ['q', 'r', 'vec2f'], ['y', '', out], ...extra], [8, 8, 1], `
       let part = N / ${columns}; let t = g.y * 4; if (g.x >= part || t >= T) { return; }
-      ${cat(columns, c => `let n${c} = ${name == 'glu' || name == 'mix' ? `g.x + ${c} * part` : `g.x * ${columns} + ${c}`};`)}
+      ${cat(columns, c => `let n${c} = ${apart ? `g.x + ${c} * part` : `g.x * ${columns} + ${c}`};`)}
       ${each((r, c) => `var o${r}${c} = vec4i();`)}
       for (var k = 0; k < K; k++) {
         ${cat(4, r => `let a${r} = x[(t + ${r}) * K + k];`)}
@@ -42,17 +42,17 @@ function shaders(H) {
   }
   const both = f => r => cat(2, c => `{ let at = (t + ${r}) * N + n${c}; y[at] = ${f(`v${r}${c}`)}; }`)
   product('plain', 2, [], both(v => `${H}(${v})`))
-  product('rows', 2, [], both(v => v), 'vec4f')
+  product('rows', 2, [], both(v => v), { out: 'vec4f' })
   product('swoosh', 2, [], both(v => `${H}(swoosh_l(${v}))`))
   product('add', 2, [], both(v => `${H}(${v} + vec4f(y[at]))`))
   product('sum', 2, [['x0', 'r', H]], both(v => `${H}(${v} + vec4f(x0[at]))`))
-  product('glu', 2, [], r => `y[(t + ${r}) * part + n0] = ${H}(v${r}0 * sigmoid(v${r}1));`)
-  product('mix', 3, [['gate', '', H]], r => `y[(t + ${r}) * part + n0] = ${H}(v${r}1 * wide_tanh(v${r}0)); gate[(t + ${r}) * part + n0] = ${H}(v${r}2);`)
+  product('glu', 2, [], r => `y[(t + ${r}) * part + n0] = ${H}(v${r}0 * sigmoid(v${r}1));`, { apart: true })
+  product('mix', 3, [['gate', '', H]], r => `y[(t + ${r}) * part + n0] = ${H}(v${r}1 * wide_tanh(v${r}0)); gate[(t + ${r}) * part + n0] = ${H}(v${r}2);`, { apart: true })
 
   // A row to a workgroup's line of 16 invocations, four lines at once. `gather` combines what each has found.
   const LINE = [16, 4, 1], shared = type => `var<workgroup> m: array<${type}, 64>;`
-  const gather = (mine, start, combine) => `m[l.y * 16 + l.x] = ${mine}; workgroupBarrier();
-      var all = ${start}; for (var i = 0; i < 16; i++) { let v = m[l.y * 16 + i]; all = ${combine}; } workgroupBarrier();`
+  const gather = (mine, start, combine, all = 'var all') => `m[l.y * 16 + l.x] = ${mine}; workgroupBarrier();
+      ${all} = ${start}; for (var i = 0; i < 16; i++) { let v = m[l.y * 16 + i]; all = ${combine}; } workgroupBarrier();`
   // Each row to 8 bits by its own range. `q` gets the step and the zero.
   all.push(['quantize', ['K', 'T'], [['x', 'r', H], ['y', '', 'u32'], ['q', '', 'vec2f']], LINE, `
       let t = g.y; let live = t < T; var lo = ${H}(); var hi = ${H}();
@@ -80,7 +80,7 @@ function shaders(H) {
       ${gather('max(max(a.x, a.y), max(a.z, a.w))', '-1e30', 'max(all, v)')}
       let top = all; a = vec4f();
       if (live) { for (var k = l.x; k < S; k += 16) { a += select(vec4f(), exp(max(x[row + k] - top, vec4f(-80))), id + 4 * k < vec4i(T)); } }
-      ${gather('a.x + a.y + a.z + a.w', '0.0', 'all + v').replace('var all', 'all')}
+      ${gather('a.x + a.y + a.z + a.w', '0.0', 'all + v', 'all')}
       if (live) { for (var k = l.x; k < S; k += 16) { y[row + k] = ${H}(select(vec4f(), exp(max(x[row + k] - top, vec4f(-80))) / all, id + 4 * k < vec4i(T))); } }`, shared('f32')])
   // The attention's weights times values: each head's own, or all by the first head's and then gated.
   for (const [name, head, gate] of [['attend', 'n / 3', ''], ['attend_gated', '0', ' * gate[at]']]) {

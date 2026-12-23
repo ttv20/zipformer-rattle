@@ -570,12 +570,34 @@ impl Patch {
         }
     }
 
-    /// Runs over [t, f, channels] with these strides and `pad` zero frequencies on either side. Leaves the first
-    /// `skip` numbers of `out` to the caller.
+    /// The first one, over 3 frames and 3 of the `BANDS`, with a zero on either side of them, to 8 channels.
+    fn first(&self, x: &[Real], t: usize, team: &Team, desks: &mut [Desk], out: &mut Vec<Real>) -> (usize, usize) {
+        const LINE: usize = BANDS + 2;
+        let Kernel::Float(w, bias) = &self.weights else { panic!("the first convolution is in floats") };
+        assert!((self.k, self.n) == (9, 8));
+        let rows = t - 2;
+        let (out, desks) = (Shared::new(room(out, rows * BANDS * 8)), Shared::new(desks));
+        team.run(rows.div_ceil(4), &|block, me| {
+            let n = 4.min(rows - block * 4);
+            // SAFETY: each block has one task, and each thread its desk.
+            let (out, desk) = unsafe { (out.part(block * 4 * BANDS * 8, n * BANDS * 8), &mut desks.part(me, 1)[0]) };
+            let lines = room(&mut desk.a, 3 * LINE);
+            for (r, out) in out.chunks_exact_mut(BANDS * 8).enumerate() {
+                for (i, to) in lines.chunks_exact_mut(LINE).enumerate() {
+                    (to[0], to[LINE - 1]) = (0.0, 0.0);
+                    to[1..=BANDS].copy_from_slice(&x[(block * 4 + r + i) * BANDS..][..BANDS]);
+                }
+                kern::first(lines, w, bias, out);
+            }
+        });
+        (rows, BANDS)
+    }
+
+    /// Runs over [t, f, channels] with these strides. Leaves the first `skip` numbers of `out` to the caller.
     #[allow(clippy::too_many_arguments)]
-    fn run(&self, x: &[Real], t: usize, f: usize, stride: (usize, usize), pad: usize, team: &Team, desks: &mut [Desk], out: &mut Vec<Real>, skip: usize) -> (usize, usize) {
+    fn run(&self, x: &[Real], t: usize, f: usize, stride: (usize, usize), team: &Team, desks: &mut [Desk], out: &mut Vec<Real>, skip: usize) -> (usize, usize) {
         let from = self.k / self.size / self.size;
-        let (rows, cols) = ((t - self.size) / stride.0 + 1, (f + 2 * pad - self.size) / stride.1 + 1);
+        let (rows, cols) = ((t - self.size) / stride.0 + 1, (f - self.size) / stride.1 + 1);
         let out = &mut room(out, skip + rows * cols * self.n)[skip..];
         let (line, wide) = (self.size * from, f * from);
         let (out, desks) = (Shared::new(out), Shared::new(desks));
@@ -585,18 +607,6 @@ impl Patch {
             // SAFETY: each block has one task, and each thread its desk.
             let (out, desk) = unsafe { (out.part(block * 4 * cols * self.n, n * cols * self.n), &mut desks.part(me, 1)[0]) };
             let source = |r: usize, i: usize| &x[((block * 4 + r) * stride.0 + i) * wide..][..wide];
-            if let (Kernel::Float(w, bias), 1, 3, 8, 1) = (&self.weights, from, self.size, self.n, pad) {
-                let lines = room(&mut desk.a, 3 * (f + 2));
-                for (r, out) in out.chunks_exact_mut(cols * 8).enumerate() {
-                    for (i, to) in lines.chunks_exact_mut(f + 2).enumerate() {
-                        (to[0], to[f + 1]) = (0.0, 0.0);
-                        to[1..=f].copy_from_slice(source(r, i));
-                    }
-                    kern::first(lines, w, bias, stride.1, out);
-                }
-                return;
-            }
-            assert!(pad == 0);
             let patches = room(&mut desk.a, n * cols * self.k);
             for (r, patches) in patches.chunks_exact_mut(cols * self.k).enumerate() {
                 for i in 0..self.size {
@@ -631,12 +641,12 @@ impl Embed {
     fn run(&self, x: &[Real], t: usize, past: &mut Past, streams: bool, w: &mut Work, out: &mut Vec<Real>) -> usize {
         let Work { q, a, b, c, team, desks, .. } = w;
         let row = PLACES * CHANNELS;
-        let (t, f) = self.convs[0].run(x, t, BANDS, (1, 1), 1, team, desks, a, 0);
+        let (t, f) = self.convs[0].first(x, t, team, desks, a);
         kern::share(&mut a[..t * f * 8], team, kern::swoosh_r);
-        let (t, f) = self.convs[1].run(a, t, f, (2, 2), 0, team, desks, b, 0);
+        let (t, f) = self.convs[1].run(a, t, f, (2, 2), team, desks, b, 0);
         kern::share(&mut b[..t * f * 32], team, kern::swoosh_r);
         // The image has room for the stream's past before it.
-        let (t, f) = self.convs[2].run(b, t, f, (1, 2), 0, team, desks, a, 3 * row);
+        let (t, f) = self.convs[2].run(b, t, f, (1, 2), team, desks, a, 3 * row);
         assert!(f == PLACES);
         kern::share(&mut a[3 * row..][..t * row], team, kern::swoosh_r);
         let made = if streams { t - 3 } else { t };

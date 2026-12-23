@@ -1,4 +1,4 @@
-//! Kaldi's log mel features, as sherpa-onnx computes them: 80 bands from 20 to 7600 Hz, frames of
+//! Kaldi's log mel features, as sherpa-onnx computes them: 80 bands from 20 Hz to `high`, frames of
 //! 25 ms every 10 ms that are centered (snip_edges = false), and samples in [-1, 1].
 //!
 //! `W` frames go through the transform at once, one in each lane.
@@ -26,10 +26,10 @@ fn mel(hz: f64) -> f64 {
 }
 
 impl Fbank {
-    pub fn new() -> Fbank {
+    pub fn new(high: f64) -> Fbank {
         let turn = 2.0 * std::f64::consts::PI;
         let window = (0..FRAME).map(|i| (0.5 - 0.5 * (turn * i as f64 / (FRAME - 1) as f64).cos()).powf(0.85) as f32).collect();
-        let (low, high) = (mel(20.0), mel(7600.0));
+        let (low, high) = (mel(20.0), mel(high));
         let step = (high - low) / (BANDS + 1) as f64;
         let mut bands = Vec::new();
         for b in 0..BANDS {

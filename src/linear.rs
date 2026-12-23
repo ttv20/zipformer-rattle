@@ -75,15 +75,22 @@ impl Linear {
 
     /// `out` = `x` * weights + bias, for `t` rows.
     pub fn run<A: Number, B: Number>(&self, x: &[A], t: usize, out: &mut [B], q: &mut Vec<Q>, team: &Team) {
-        self.go::<A, B, false>(x, t, out, q, team);
+        self.go::<A, B, false, false>(x, t, out, q, team);
     }
 
     /// `out` += `x` * weights + bias
     pub fn add(&self, x: &[Real], t: usize, out: &mut [Real], q: &mut Vec<Q>, team: &Team) {
-        self.go::<Real, Real, true>(x, t, out, q, team);
+        self.go::<Real, Real, true, false>(x, t, out, q, team);
     }
 
-    fn go<A: Number, B: Number, const ADD: bool>(&self, x: &[A], t: usize, out: &mut [B], q: &mut Vec<Q>, team: &Team) {
+    /// The same for at most `ROWS` rows, each with a range of its own, so that it doesn't depend on the others. For diarization-rust.
+    #[allow(dead_code)]
+    pub fn add_each(&self, x: &[Real], t: usize, out: &mut [Real], q: &mut Vec<Q>, team: &Team) {
+        assert!(t <= ROWS);
+        self.go::<Real, Real, true, true>(x, t, out, q, team);
+    }
+
+    fn go<A: Number, B: Number, const ADD: bool, const OWN: bool>(&self, x: &[A], t: usize, out: &mut [B], q: &mut Vec<Q>, team: &Team) {
         let (k, n) = (self.k, self.n);
         assert!(x.len() >= t * k && out.len() >= t * n);
         #[cfg(feature = "calibrate")]
@@ -91,8 +98,14 @@ impl Linear {
         // The file pads the inputs to whole groups of four.
         let stride = k.next_multiple_of(4);
         let q = room(q, t * stride);
-        let (step, zero) = quantize(&x[..t * k], k, stride, q, team);
-        let step = F::splat(step);
+        let mut ranges = [(0f32, 0i32); ROWS];
+        if OWN {
+            for (r, range) in ranges[..t].iter_mut().enumerate() {
+                *range = quantize(&x[r * k..][..k], k, stride, &mut q[r * stride..][..stride], team);
+            }
+        } else {
+            ranges = [quantize(&x[..t * k], k, stride, q, team); ROWS];
+        }
         let panels = n.div_ceil(NR);
         let groups = stride / GROUP;
         // Blocks of rows whose inputs stay in the cache while every panel passes over them.
@@ -119,10 +132,11 @@ impl Linear {
                         let bias = self.bias.as_ptr().add(p * NR);
                         let (b0, b1) = (ld(bias), ld(bias.add(W)));
                         let sums = self.sums.as_ptr().add(p * NR).cast::<I>();
-                        let (z0, z1) = offsets(sums, zero);
                         let scale = self.scale.as_ptr().add(p * NR);
-                        let (s0, s1) = (ld(scale) * step, ld(scale.add(W)) * step);
                         for i in 0..rows {
+                            let (step, zero) = ranges[if OWN { r + i } else { 0 }];
+                            let (z0, z1) = offsets(sums, zero);
+                            let (s0, s1) = (ld(scale) * F::splat(step), ld(scale.add(W)) * F::splat(step));
                             let lo = B::Lanes::narrow(to_float(acc[2 * i] - z0).fuse(s0, b0));
                             let hi = B::Lanes::narrow(to_float(acc[2 * i + 1] - z1).fuse(s1, b1));
                             let o = out.at((r + i) * n + p * NR);
@@ -159,7 +173,7 @@ type Sums = [I; 2 * ROWS];
 const SMALL: usize = 200_000;
 
 /// The least and the most of these numbers and 0. Four sums at a time, so that none waits for the last.
-fn range<T: Number>(x: &[T]) -> (f32, f32) {
+pub fn range<T: Number>(x: &[T]) -> (f32, f32) {
     let zero = T::Lanes::all(0.0);
     let (mut a, mut b, mut c, mut d) = ((zero, zero), (zero, zero), (zero, zero), (zero, zero));
     let more = |all: (T::Lanes, T::Lanes), v: T::Lanes| (v.smaller(all.0), v.larger(all.1));
@@ -249,6 +263,13 @@ fn to_float(v: I) -> F {
     v.cast::<f32>()
 }
 
+/// The sums of the products of neighbors.
+#[inline(always)]
+#[cfg(target_arch = "wasm32")]
+fn madd(a: Simd<i16, NR>, b: Simd<i16, NR>) -> I {
+    core::arch::wasm32::i32x4_dot_i16x8(a.into(), b.into()).into()
+}
+
 #[cfg(not(any(all(target_arch = "aarch64", target_feature = "dotprod"), all(target_arch = "x86_64", not(feature = "rattle")), target_feature = "relaxed-simd")))]
 mod int8 {
     //! Pairs of 16-bit numbers. The inputs have no zero point left in them.
@@ -289,12 +310,6 @@ mod int8 {
     }
 
     /// The sums of the products of neighbors.
-    #[inline(always)]
-    #[cfg(target_arch = "wasm32")]
-    fn madd(a: H, b: H) -> I {
-        core::arch::wasm32::i32x4_dot_i16x8(a.into(), b.into()).into()
-    }
-
     #[inline(always)]
     #[cfg(not(target_arch = "wasm32"))]
     fn madd(a: H, b: H) -> I {
@@ -386,6 +401,7 @@ mod int8 {
     #[inline(always)]
     #[cfg(target_arch = "wasm32")]
     fn product() -> Product {
+        // SAFETY: `dot` reads one group of inputs and a vector of weights, which are there.
         match unsafe { dot(I::splat(0), [core::hint::black_box(255u8); 4].as_ptr(), [core::hint::black_box(-128i8); 16].as_ptr())[0] } {
             512 => Product::Signed,
             -130_560 => Product::Unsigned,
@@ -512,92 +528,89 @@ mod int8 {
         }
     }
 
-    /// `R` rows by a panel, whose products are added in 16 bits, those of `MANY` groups at once.
-    #[inline(never)]
+    /// For the product that adds in 16 bits.
     #[cfg(not(any(target_arch = "aarch64", target_feature = "avxvnni")))]
-    unsafe fn short<const R: usize, const MANY: usize>(a: *const Q, stride: usize, w: *const i8, groups: usize, out: &mut Sums) {
-        let mut acc = [[I::splat(0); 2]; R];
-                let mut g = 0;
-        while g < groups {
-            let to = if g + MANY <= groups { g + MANY } else { groups };
-            for (r, acc) in acc.iter_mut().enumerate() {
-                let mut all = [H::splat(0); 2];
-                for g in g..to {
+    mod short {
+        use super::*;
+
+        type H = Simd<i16, NR>;
+
+        /// `R` rows by a panel, whose products are added in 16 bits, those of `MANY` groups at once.
+        #[inline(never)]
+        pub unsafe fn short<const R: usize, const MANY: usize>(a: *const Q, stride: usize, w: *const i8, groups: usize, out: &mut Sums) {
+            let mut acc = [[I::splat(0); 2]; R];
+            let mut g = 0;
+            while g < groups {
+                let to = if g + MANY <= groups { g + MANY } else { groups };
+                for (r, acc) in acc.iter_mut().enumerate() {
+                    let mut all = [H::splat(0); 2];
+                    for g in g..to {
+                        unsafe {
+                            let a = I::splat(a.add(r * stride + 4 * g).cast::<i32>().read_unaligned());
+                            let w = w.add(4 * PANEL * g);
+                            for c in 0..2 {
+                                all[c] += pairs(a, w.add(4 * W * c));
+                            }
+                        }
+                    }
+                    acc[0] += madd(all[0], H::splat(1));
+                    acc[1] += madd(all[1], H::splat(1));
+                }
+                g = to;
+            }
+            for (r, acc) in acc.iter().enumerate() {
+                out[2 * r] = acc[0];
+                out[2 * r + 1] = acc[1];
+            }
+        }
+
+        /// `R` rows by a panel whose products don't fit there. Each half of it has room for its weights in 16 bits.
+        #[inline(never)]
+        pub unsafe fn wide<const R: usize>(a: *const Q, stride: usize, w: *const i8, groups: usize, out: &mut Sums) {
+            for half in 0..2 {
+                // Two sums for each column, of the first and the last two inputs of each group.
+                let mut acc = [[I::splat(0); 2]; R];
+                for g in 0..groups {
                     unsafe {
-                        let a = I::splat(a.add(r * stride + 4 * g).cast::<i32>().read_unaligned());
-                        let w = w.add(4 * PANEL * g);
-                        for c in 0..2 {
-                            all[c] += pairs(a, w.add(4 * W * c));
+                        let w = w.add(4 * PANEL * g + 4 * W * half).cast::<Simd<i8, NR>>();
+                        let w = [w.read_unaligned().cast::<i16>(), w.add(1).read_unaligned().cast::<i16>()];
+                        for (r, acc) in acc.iter_mut().enumerate() {
+                            let a = Simd::<u32, { NR / 4 }>::splat(a.add(r * stride + 4 * g).cast::<u32>().read_unaligned());
+                            let a = core::mem::transmute::<Simd<u32, { NR / 4 }>, Simd<u8, NR>>(a).cast::<i16>();
+                            acc[0] += madd(a, w[0]);
+                            acc[1] += madd(a, w[1]);
                         }
                     }
                 }
-                acc[0] += madd(all[0], H::splat(1));
-                acc[1] += madd(all[1], H::splat(1));
-            }
-            g = to;
-        }
-        for (r, acc) in acc.iter().enumerate() {
-            out[2 * r] = acc[0];
-            out[2 * r + 1] = acc[1];
-        }
-    }
-
-    /// `R` rows by a panel whose products don't fit there. Each half of it has room for its weights in 16 bits.
-    #[inline(never)]
-    #[cfg(not(any(target_arch = "aarch64", target_feature = "avxvnni")))]
-    unsafe fn wide<const R: usize>(a: *const Q, stride: usize, w: *const i8, groups: usize, out: &mut Sums) {
-        for half in 0..2 {
-            // Two sums for each column, of the first and the last two inputs of each group.
-            let mut acc = [[I::splat(0); 2]; R];
-            for g in 0..groups {
-                unsafe {
-                    let w = w.add(4 * PANEL * g + 4 * W * half).cast::<Simd<i8, NR>>();
-                    let w = [w.read_unaligned().cast::<i16>(), w.add(1).read_unaligned().cast::<i16>()];
-                    for (r, acc) in acc.iter_mut().enumerate() {
-                        let a = Simd::<u32, { NR / 4 }>::splat(a.add(r * stride + 4 * g).cast::<u32>().read_unaligned());
-                        let a = core::mem::transmute::<Simd<u32, { NR / 4 }>, Simd<u8, NR>>(a).cast::<i16>();
-                        acc[0] += madd(a, w[0]);
-                        acc[1] += madd(a, w[1]);
-                    }
+                for (r, acc) in acc.iter().enumerate() {
+                    let (first, last) = acc[0].deinterleave(acc[1]);
+                    out[2 * r + half] = first + last;
                 }
             }
-            for (r, acc) in acc.iter().enumerate() {
-                let (first, last) = acc[0].deinterleave(acc[1]);
-                out[2 * r + half] = first + last;
-            }
         }
-    }
 
-    #[cfg(not(any(target_arch = "aarch64", target_feature = "avxvnni")))]
-    type H = Simd<i16, NR>;
+        /// The sums of two products each.
+        #[inline(always)]
+        #[cfg(target_arch = "x86_64")]
+        unsafe fn pairs(a: I, w: *const i8) -> H {
+            use core::arch::x86_64::*;
+            unsafe { _mm256_maddubs_epi16(a.into(), _mm256_loadu_si256(w.cast())).into() }
+        }
 
-    /// The sums of two products each.
-    #[inline(always)]
-    #[cfg(all(target_arch = "x86_64", not(target_feature = "avxvnni")))]
-    unsafe fn pairs(a: I, w: *const i8) -> H {
-        use core::arch::x86_64::*;
-        unsafe { _mm256_maddubs_epi16(a.into(), _mm256_loadu_si256(w.cast())).into() }
-    }
+        #[inline(always)]
+        #[cfg(target_arch = "wasm32")]
+        unsafe fn pairs(a: I, w: *const i8) -> H {
+            use core::arch::wasm32::*;
+            unsafe { i16x8_relaxed_dot_i8x16_i7x16(v128_load(w.cast()), a.into()).into() }
+        }
 
-    #[inline(always)]
-    #[cfg(target_arch = "wasm32")]
-    unsafe fn pairs(a: I, w: *const i8) -> H {
-        use core::arch::wasm32::*;
-        unsafe { i16x8_relaxed_dot_i8x16_i7x16(v128_load(w.cast()), a.into()).into() }
-    }
-
-    /// The sums of the products of neighbors.
-    #[inline(always)]
-    #[cfg(all(target_arch = "x86_64", not(target_feature = "avxvnni")))]
-    fn madd(a: H, b: H) -> I {
-        // SAFETY: every build for x86-64 has AVX2.
-        unsafe { core::arch::x86_64::_mm256_madd_epi16(a.into(), b.into()).into() }
-    }
-
-    #[inline(always)]
-    #[cfg(target_arch = "wasm32")]
-    fn madd(a: H, b: H) -> I {
-        core::arch::wasm32::i32x4_dot_i16x8(a.into(), b.into()).into()
+        /// The sums of the products of neighbors.
+        #[inline(always)]
+        #[cfg(target_arch = "x86_64")]
+        fn madd(a: H, b: H) -> I {
+            // SAFETY: every build for x86-64 has AVX2.
+            unsafe { core::arch::x86_64::_mm256_madd_epi16(a.into(), b.into()).into() }
+        }
     }
 
     /// `R` rows by a panel.
@@ -632,7 +645,8 @@ mod int8 {
         if cfg!(target_arch = "x86_64") && rest >= 6 && rest != 8 && rest != 9 { 6 } else { rest.min(4) }
     }
 
-    pub unsafe fn kernel(rows: usize, a: *const Q, stride: usize, w: *const i8, groups: usize, _care: u8, out: &mut Sums) {
+    pub unsafe fn kernel(rows: usize, a: *const Q, stride: usize, w: *const i8, groups: usize, care: u8, out: &mut Sums) {
+        let _ = care; // only the product that adds in 16 bits asks
         #[cfg(target_arch = "aarch64")]
         unsafe {
             match rows {
@@ -664,7 +678,8 @@ mod int8 {
         }
         #[cfg(not(any(target_arch = "aarch64", target_feature = "avxvnni")))]
         unsafe {
-            match _care as usize {
+            use short::{short, wide};
+            match care as usize {
                 LONG => all!(short, LONG),
                 1 => all!(short, 1),
                 _ => all!(wide),

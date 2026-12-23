@@ -12,6 +12,7 @@ pub struct Engine {
     pub(crate) encoder: Encoder,
     pub(crate) transducer: Transducer,
     pub(crate) fbank: Fbank,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) file: Arc<Bytes>,
 }
 
@@ -33,7 +34,7 @@ impl Engine {
     /// `threads` help to unpack a small file.
     pub fn new(model: Bytes, threads: usize) -> Result<Engine, String> {
         let f = File::new(model, threads)?;
-        Ok(Engine { encoder: Encoder::new(&f), transducer: Transducer::new(&f), fbank: Fbank::new(), file: f.data.clone() })
+        Ok(Engine { encoder: Encoder::new(&f), transducer: Transducer::new(&f), fbank: Fbank::new(7600.0), file: f.data.clone() })
     }
 
     /// The mode that streams, or the one that doesn't, or the only one that the file has.
@@ -92,12 +93,14 @@ impl Engine {
     }
 
     /// For an encoder outside of the engine: ends a whole recording, and gives its features.
+    #[cfg(target_arch = "wasm32")]
     pub fn features<'a>(&self, s: &'a mut Stream) -> &'a [f32] {
         self.listen(s, true);
         &s.features
     }
 
     /// Goes on from the rows that such an encoder made of them.
+    #[cfg(target_arch = "wasm32")]
     pub fn search(&self, s: &mut Stream, rows: &[f32]) {
         let team = s.team.clone();
         team.gather(|| self.transducer.run(rows, &mut s.search));

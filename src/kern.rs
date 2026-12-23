@@ -2,7 +2,7 @@
 //!
 //! One source for every target. A vector has `W` lanes, and a panel has `NR` = 2 W columns.
 //! Rattle compiles the portable code. rustc's builds replace the matrix kernel, a minimum and a maximum on
-//! ARM, and the fused multiply-add of relaxed WebAssembly, by the instructions.
+//! ARM, and the fused multiply-add of relaxed WebAssembly, by the instructions, and with fp16 all of `Lanes`.
 
 use crate::team::{Shared, Team};
 use std::ops::{Add, Div, Mul, Sub};
@@ -88,6 +88,7 @@ impl Lanes for F {
     #[inline(always)]
     fn larger(self, b: F) -> F {
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: every build for ARM has NEON, here and below.
         return arm(self, b, |a, b| unsafe { core::arch::aarch64::vmaxq_f32(a, b) });
         #[cfg(not(target_arch = "aarch64"))]
         self.simd_gt(b).select(self, b)
@@ -276,12 +277,8 @@ pub fn room<T: Copy + Default>(v: &mut Vec<T>, n: usize) -> &mut [T] {
     &mut v[..n]
 }
 
-// ---------------------------------------------------------------------------------------------
 /// 1.5 * 2^23. Adding it to a small float leaves the nearest whole number in the low bits, ties to even.
 pub const MAGIC: f32 = 12582912.0;
-
-// ---------------------------------------------------------------------------------------------
-// Floats
 
 /// Packs a [k, n] matrix, whose row i starts at `i * step`, into panels of `P` columns.
 pub fn pack_rows<const P: usize>(b: &[Real], step: usize, k: usize, n: usize, out: &mut [Real]) {
@@ -376,7 +373,7 @@ const HALF: bool = cfg!(target_feature = "fp16");
 pub const NARROW: usize = if HALF || cfg!(target_arch = "x86_64") { NR } else { 12 };
 const NARROW_MR: usize = if cfg!(target_arch = "aarch64") { 6 } else { MR };
 
-/// `rows` rows, which are 1 or those of the panel's width, by a panel of `P` columns.
+/// `rows` rows, which are 1 or those of the panel's width, or with fp16 a power of 2 up to those, by a panel of `P` columns.
 #[inline(always)]
 unsafe fn kernel<const P: usize>(rows: usize, a: *const Real, lda: usize, b: *const Real, k: usize, o: *mut Real, ldo: usize) {
     unsafe {
@@ -540,14 +537,14 @@ pub unsafe fn taps(bias: *const Real, x: *const Real, line: usize, rows: usize, 
 /// One frame of the first convolution: 3 by 3 inputs of one channel to 8. `x` has three lines, and `w`
 /// is from `pack_rows`.
 #[inline(never)]
-pub fn first(x: &[Real], w: &[Real], bias: &[Real], stride: usize, out: &mut [Real]) {
+pub fn first(x: &[Real], w: &[Real], bias: &[Real], out: &mut [Real]) {
     let (line, cols) = (x.len() / 3, out.len() / 8);
-    assert!(cols > 0 && line >= (cols - 1) * stride + 3 && w.len() >= 8 * NR + 8 && bias.len() >= 8);
+    assert!(cols > 0 && line >= cols + 2 && w.len() >= 8 * NR + 8 && bias.len() >= 8);
     for c in 0..cols {
         for v in (0..8).step_by(W) {
             // SAFETY: the assertion covers three inputs of each line, nine rows of weights and 8 numbers of `out`.
             unsafe {
-                let mut p = x.as_ptr().add(c * stride);
+                let mut p = x.as_ptr().add(c);
                 let mut q = w.as_ptr().add(v);
                 let mut all = ld(bias.as_ptr().add(v));
                 for _ in 0..3 {

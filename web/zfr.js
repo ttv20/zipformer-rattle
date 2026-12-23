@@ -37,71 +37,78 @@ const shared = () => {
   }
 }
 
+/**
+ * Starts the engine called `name`, and gives what `load` makes of it. `get` fetches one of its .wasm files by name.
+ * If `load` fails, no thread stays behind.
+ */
+export async function start(name, get, threads = globalThis.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency) : 1, load) {
+  let memory = threads > 1 ? shared() : undefined
+  if (!memory) threads = 1
+  const helpers = []
+  let next = 0
+  const open = async kind => {
+    const source = await get(`${name}${kind}${memory ? '-threads' : ''}.wasm`)
+    const module = await (source instanceof Response ? WebAssembly.compileStreaming(source) : WebAssembly.compile(source))
+    // The engine never has more tasks at once than helpers, and one that still ends the last task gets to this one after it.
+    const spawn = task => { helpers[next++ % helpers.length].postMessage({ id: next, task }); return next }
+    const { exports } = await WebAssembly.instantiate(module, memory && system(memory, spawn))
+    exports._initialize?.()
+    return { module, x: exports }
+  }
+  let { module, x } = WebAssembly.validate(RELAXED) ? await open('-relaxed') : {}
+  if (!x?.[name + '_fits']()) {
+    // A memory serves one module: the first has put its data there already.
+    if (x && memory && !(memory = shared())) threads = 1
+    ;({ module, x } = await open(''))
+  }
+  // They have to run before the first task, as this thread waits for them without returning to its events.
+  const ready = Promise.all(Array.from({ length: threads - 1 }, () => new Promise((resolve, reject) => {
+    const helper = new Worker(new URL('./helper.js', import.meta.url), { type: 'module' })
+    helper.onmessage = resolve
+    helper.onerror = reject
+    helper.postMessage({ module, memory })
+    helpers.push(helper)
+  })))
+  ready.catch(() => {}) // `load` may fail before it waits for them
+  memory ??= x.memory
+  /** Puts a file into the engine's memory: its place and size. */
+  const place = async file => {
+    const whole = file instanceof ArrayBuffer || ArrayBuffer.isView(file)
+    const blob = whole ? undefined : file instanceof Response ? await file.blob() : file
+    const size = blob ? blob.size : file.byteLength
+    const at = x[name + '_alloc'](size)
+    const put = (part, to) => new Uint8Array(memory.buffer).set(part, to)
+    if (whole) put(new Uint8Array(file.buffer ?? file, file.byteOffset ?? 0, size), at)
+    else {
+      // In parts, so that the page doesn't hold the model twice.
+      const reader = blob.stream().getReader()
+      for (let to = at, part; (part = (await reader.read()).value); to += part.length) put(part, to)
+    }
+    return [at, size]
+  }
+  const close = () => { for (const helper of helpers) helper.terminate() }
+  try { return await load({ x, memory, threads, ready, place, close }) } catch (e) { close(); throw e }
+}
+
 export class Zfr {
   /**
    * `model` is a Response, a Blob (such as a File of the origin's private file system) or an ArrayBuffer.
    * `get` fetches one of the .wasm files by its name. `base`, in any of these forms, is the model that a small file
    * from tools/over.py needs.
    */
-  static async load(model, get, threads = globalThis.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency) : 1, base) {
-    let memory = threads > 1 ? shared() : undefined
-    if (!memory) threads = 1
-    const helpers = []
-    let next = 0
-    const start = async name => {
-      const source = await get(memory ? name.replace('.', '-threads.') : name)
-      const module = await (source instanceof Response ? WebAssembly.compileStreaming(source) : WebAssembly.compile(source))
-      // The engine never has more tasks at once than helpers, and one that still ends the last task gets to this one after it.
-      const spawn = task => { helpers[next++ % helpers.length].postMessage({ id: next, task }); return next }
-      const { exports } = await WebAssembly.instantiate(module, memory && system(memory, spawn))
-      exports._initialize?.()
-      return { module, x: exports }
-    }
-    let { module, x } = WebAssembly.validate(RELAXED) ? await start('zfr-relaxed.wasm') : {}
-    if (!x?.zfr_fits()) {
-      // A memory serves one module: the first has put its data there already.
-      if (x && memory && !(memory = shared())) threads = 1
-      ;({ module, x } = await start('zfr.wasm'))
-    }
-    // They have to run before the first task, as this thread waits for them without returning to its events.
-    const ready = Array.from({ length: threads - 1 }, () => new Promise((resolve, reject) => {
-      const helper = new Worker(new URL('./helper.js', import.meta.url), { type: 'module' })
-      helper.onmessage = resolve
-      helper.onerror = reject
-      helper.postMessage({ module, memory })
-      helpers.push(helper)
-    }))
-    /** Puts a file into the engine's memory: its place and size. */
-    const place = async file => {
-      const whole = file instanceof ArrayBuffer || ArrayBuffer.isView(file)
-      const blob = whole ? undefined : file instanceof Response ? await file.blob() : file
-      const size = blob ? blob.size : file.byteLength
-      const at = x.zfr_alloc(size)
-      const put = (part, to) => new Uint8Array((memory ?? x.memory).buffer).set(part, to)
-      if (whole) put(new Uint8Array(file.buffer ?? file, file.byteOffset ?? 0, size), at)
-      else {
-        // In parts, so that the page doesn't hold the model twice.
-        const reader = blob.stream().getReader()
-        for (let to = at, part; (part = (await reader.read()).value); to += part.length) put(part, to)
-      }
-      return [at, size]
-    }
-    const files = [...(base ? await place(base) : []), ...await place(model)]
-    await Promise.all(ready)
-    const engine = base ? x.zfr_load_over(...files, threads) : x.zfr_load(...files, threads)
-    if (!engine) throw new Error('not a .zfr model of this version')
-    return new Zfr(x, memory ?? x.memory, engine, threads, helpers)
-  }
-
-  constructor(x, memory, engine, threads, helpers) {
-    Object.assign(this, { x, memory, engine, threads, helpers })
+  static load(model, get, threads, base) {
+    return start('zfr', get, threads, async ({ x, memory, threads, ready, place, close }) => {
+      const files = [...(base ? await place(base) : []), ...await place(model)]
+      await ready
+      const engine = base ? x.zfr_load_over(...files, threads) : x.zfr_load(...files, threads)
+      if (!engine) throw new Error('not a .zfr model of this version')
+      // `close` ends the helpers. The rest goes when nothing holds the engine.
+      return Object.assign(new Zfr(), { x, memory, engine, threads, close })
+    })
   }
 
   /** `live` gives text while the sound arrives, if the model has both ways. */
   stream(beam = 4, live = false) { return new Stream(this, beam, live) }
-
-  /** Ends the helpers. The rest goes when nothing holds the engine. */
-  close() { for (const helper of this.helpers) helper.terminate() }
 }
 
 class Stream {
