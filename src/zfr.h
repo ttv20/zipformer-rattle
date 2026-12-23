@@ -38,6 +38,9 @@ typedef struct zfr_paths_t {
     const uint32_t *row;   // [steps] the row of each step, twice for a row with two steps
 } zfr_paths_t;
 void zfr_detail(zfr_handle *, float gap); // call before the first zfr_push; notes paths that leave the beam within `gap` of the best
+// Call before the first zfr_push, with zfr_detail or without. Each step then merges the best 2 x beam ways to go on, and
+// keeps `beam` different texts: more alternatives for zfr_paths. The text may differ from that of a plain zfr_stream.
+void zfr_distinct(zfr_handle *);
 const zfr_paths_t *zfr_paths(zfr_handle *); // lives until the next zfr_paths or zfr_end; needs zfr_detail
 // log P(sound of the steps from..to-1 | text) for each of n texts, over all the ways to place the tokens, at most
 // one on a step. a and b are the two tokens before (-1, 0 at the start of the sound). `tokens` has the texts one

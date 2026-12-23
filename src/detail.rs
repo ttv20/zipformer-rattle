@@ -143,6 +143,13 @@ pub unsafe extern "C" fn zfr_detail(stream: *mut Handle, gap: f32) {
 /// # Safety
 /// See `zfr_detail`.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn zfr_distinct(stream: *mut Handle) {
+    unsafe { &mut *stream }.stream.search.distinct = true;
+}
+
+/// # Safety
+/// See `zfr_detail`.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn zfr_paths(stream: *mut Handle) -> *const Paths {
     let handle = unsafe { &mut *stream };
     &handle.paths.insert(flat(&handle.stream.search)).1

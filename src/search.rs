@@ -91,6 +91,9 @@ pub(crate) struct Detail {
 
 pub struct Search {
     beam: usize,
+    /// Whether a step merges the best 2 x `beam` ways to go on, and then keeps `beam` texts. Otherwise it
+    /// merges the best `beam`, as icefall does, which may leave fewer texts.
+    pub(crate) distinct: bool,
     pub(crate) nodes: Vec<Node>,
     pub(crate) paths: Vec<Path>,
     pub(crate) detail: Option<Detail>,
@@ -188,6 +191,7 @@ impl Transducer {
     pub fn search(&self, beam: usize, team: Arc<Team>) -> Search {
         Search {
             beam,
+            distinct: false,
             nodes: Vec::new(),
             paths: vec![Path { node: 0, last: [-1, 0], length: 2, hash: 0, score: 0.0 }],
             detail: None,
@@ -294,8 +298,9 @@ impl Transducer {
             d.any.extend(logits.chunks_exact(vocab).map(|line| log_sum(&line[1..])));
         }
         let gap = s.detail.as_ref().map(|d| d.gap);
-        // The best `beam` ways to go on, best last, and those of the rest that are above `low`.
-        let mut best: Vec<(f32, usize)> = Vec::with_capacity(s.beam + 1);
+        // The best `keep` ways to go on, best last, and those of the rest that are above `low`.
+        let keep = if s.distinct { 2 * s.beam } else { s.beam };
+        let mut best: Vec<(f32, usize)> = Vec::with_capacity(keep + 1);
         let mut rest: Vec<(f32, usize)> = Vec::new();
         let (mut floor, mut low) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
         for (p, line) in logits.chunks_exact(vocab).enumerate() {
@@ -308,11 +313,11 @@ impl Transducer {
                 }
                 for (i, v) in chunk.iter().enumerate() {
                     let way = (*v + shift, p * vocab + c * W + i);
-                    if way.0 > floor || best.len() < s.beam {
+                    if way.0 > floor || best.len() < keep {
                         let at = best.partition_point(|b| b.0 < way.0);
                         best.insert(at, way);
-                        let out = (best.len() > s.beam).then(|| best.remove(0));
-                        if best.len() == s.beam {
+                        let out = (best.len() > keep).then(|| best.remove(0));
+                        if best.len() == keep {
                             floor = best[0].0;
                         }
                         low = gap.map_or(floor, |g| floor.min(best[best.len() - 1].0 - g));
@@ -327,11 +332,16 @@ impl Transducer {
         for (score, at) in best.iter().rev() {
             add(&mut paths, s.extend(*score, *at, vocab, self.unknown));
         }
+        let mut fell: Vec<Path> = Vec::new();
+        if s.distinct {
+            paths.sort_by(|a, b| b.score.total_cmp(&a.score));
+            fell = paths.split_off(s.beam.min(paths.len()));
+        }
         if let Some(gap) = gap {
             let top = paths.iter().map(|p| p.score).fold(f32::NEG_INFINITY, f32::max);
             rest.retain(|r| r.0 >= top - gap);
             rest.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let mut fell: Vec<Path> = Vec::new();
+            fell.retain(|p| p.score >= top - gap);
             for (score, at) in rest {
                 let path = s.extend(score, at, vocab, self.unknown);
                 // Another way to a text that the beam still has isn't an alternative to it.

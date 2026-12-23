@@ -43,10 +43,11 @@ static int parts(void) {
     free(decoder); free(logits); zfr_parts_end(p);
     return n && blank ? 0 : 10;
 }
-static int wrong;
+static int wrong, distinct;
 static void *run(void *detail) {
     zfr_handle *s = zfr_stream(engine, 4, 2, false);
     if (detail) zfr_detail(s, 6);
+    if (detail == &distinct) zfr_distinct(s);
     size_t tail = zfr_tail(engine, false) * 16000;
     float *silence = calloc(tail, 4);
     zfr_push(engine, s, sound, count);
@@ -69,6 +70,7 @@ int main(int c, char **a) {
     puts(x); zfr_unload(engine);
     if (zfr_open("/nowhere", 1) || !(engine = zfr_open(a[1], 1))) return 6;
     void *z = run(&wrong);
+    if (!wrong) free(run(&distinct)); // whose text may differ
     if (!wrong) wrong = parts();
     zfr_unload(engine);
     return strcmp(x, y) || strcmp(x, z) ? 5 : wrong;

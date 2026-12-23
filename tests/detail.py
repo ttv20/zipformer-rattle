@@ -1,6 +1,8 @@
 """python tests/detail.py [--build avx2|vnni] [--beam N] MODEL.zfr SOUND.f32...: a plain search in Python over the
-engine's parts must give the same text, paths and scores as zfr_detail, and asking for those must not change the text."""
+engine's parts must give the same text, paths and scores as zfr_detail, and asking for those must not change the text.
+Both with zfr_distinct and without."""
 import argparse
+import itertools
 import sys
 from pathlib import Path
 
@@ -30,8 +32,8 @@ def merge(ways):
     return out
 
 
-def search(rows, masked, unknown, beam):
-    paths, fell = {(): (0.0, (), ())}, {}
+def search(rows, masked, unknown, beam, distinct):
+    paths, fell, keep = {(): (0.0, (), ())}, {}, 2 * beam if distinct else beam
     for step, (row, mask) in enumerate(zip(rows, masked)):
         texts = list(paths)
         p = log_softmax(z.joiner(np.repeat(row[None], len(texts), 0), z.decoder([((-1, 0) + t)[-2:] for t in texts]), mask))
@@ -44,11 +46,12 @@ def search(rows, masked, unknown, beam):
                 any_token = np.logaddexp.reduce(p[n, 1:])
                 text, steps, sure = text + (token,), steps + (step,), sure + (p[n, token] - any_token,)
             ways.append((total.flat[i], text, steps, sure))
-            if len(ways) > beam and total.flat[i] < ways[0][0] - GAP:
+            if len(ways) > keep and total.flat[i] < ways[0][0] - GAP:
                 break
-        kept = merge(ways[:beam])
-        best = max(v[0] for v in kept.values())
-        lost = merge([w for w in ways[beam:] if w[0] >= best - GAP and w[1] not in kept])
+        ranked = sorted(merge(ways[:keep]).items(), key=lambda x: -x[1][0])
+        kept, best = dict(ranked[:beam]), ranked[0][1][0]
+        over = [(score, text, *v) for text, (score, *v) in ranked[beam:]]
+        lost = merge([w for w in over + ways[keep:] if w[0] >= best - GAP and w[1] not in kept])
         for t, v in lost.items():
             if t not in fell or fell[t][3] < v[0]:
                 fell[t] = (step, best, t, *v)
@@ -71,24 +74,28 @@ tail = np.zeros(int(z.lib.zfr_tail(z.engine, False) * 16000), np.float32)
 # The engine's e^x is an approximation, which moves all the scores of a step alike, so gaps between them are compared.
 # Forced scores are less exact: the joiner scales a batch of rows to INT8 together, and here the batches differ.
 lost, shared, bad, off_search, off_forced = 0, 0, 0, 0.0, 0.0
-for path in a.sounds:
+for path, distinct in itertools.product(a.sounds, (False, True)):
     x = np.concatenate([np.fromfile(path, np.float32), tail])
     plain = z.lib.zfr_stream(z.engine, a.beam, 1, False)
+    if distinct:
+        z.lib.zfr_distinct(plain)
     z.lib.zfr_push(z.engine, plain, _ptr(x), len(x))
     z.lib.zfr_finish(z.engine, plain)
-    r = z.search(x, a.beam, GAP)
+    r = z.search(x, a.beam, GAP, distinct=distinct)
     assert z.lib.zfr_text(z.engine, plain).decode() == r.text, path
     z.lib.zfr_end(plain)
 
     rows, masked = z.encode(x)
     assert len(rows) == len(r.row) and (np.diff(r.row, prepend=-1) == ~masked).all()
-    finals, fell = search(rows, masked, 2, a.beam)
+    finals, fell = search(rows, masked, 2, a.beam, distinct)
     # The order of the final paths is their rank, and that of others within a step is of no meaning.
     ours = [(int(r.step[i]), tuple(map(int, r.path(i)[0]))) for i in range(len(r.score))]
     theirs = [(s, t) for s, _, t, *_ in finals + fell]
     # Rounding may move a path over the edge of the gap.
     both = {t: v for t, v in zip(theirs, finals + fell)}
-    if ours[:r.finals] != theirs[:len(finals)]:
+    # Nor is the order of final paths whose ranks are all but equal, below the first.
+    ranks = [both[k][3] / (len(k[1]) + 2) for k in ours[:r.finals] if k in both]
+    if set(ours[:r.finals]) != set(theirs[:len(finals)]) or ours[0] != theirs[0] or np.diff(ranks).max(initial=0) > 1e-4:
         bad += 1
         print('final paths differ:', path)
     edge = set(ours) ^ set(theirs)

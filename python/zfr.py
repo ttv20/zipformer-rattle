@@ -23,7 +23,7 @@ _CALLS = {
     'zfr_open': (_P, C.c_char_p, _N), 'zfr_unload': (None, _P), 'zfr_tail': (C.c_float, _P, C.c_bool),
     'zfr_stream': (_P, _P, _N, _N, C.c_bool), 'zfr_push': (None, _P, _P, _F, _N), 'zfr_finish': (None, _P, _P),
     'zfr_text': (C.c_char_p, _P, _P), 'zfr_end': (None, _P),
-    'zfr_detail': (None, _P, C.c_float), 'zfr_paths': (C.POINTER(_Paths), _P),
+    'zfr_detail': (None, _P, C.c_float), 'zfr_distinct': (None, _P), 'zfr_paths': (C.POINTER(_Paths), _P),
     'zfr_score': (None, _P, _P, _N, _N, C.c_int32, C.c_int32, C.POINTER(C.c_int32), C.POINTER(_N), _N, _F),
     'zfr_parts': (_P, _N), 'zfr_parts_end': (None, _P), 'zfr_dims': (None, _P, C.POINTER(_N), C.POINTER(_N)),
     'zfr_encode': (_F, _P, _P, _F, _N, C.POINTER(_N)), 'zfr_twice': (C.c_bool, _P, _F),
@@ -86,12 +86,14 @@ class Zfr:
         self.lib.zfr_dims(self.engine, C.byref(k), C.byref(vocab))
         self.k, self.vocab = k.value, vocab.value
 
-    def search(self, audio, beam=4, gap=6.0, live=False):
+    def search(self, audio, beam=4, gap=6.0, live=False, distinct=False):
         """Transcribes a whole recording, 16 kHz in [-1, 1]. The caller adds the silence that the model needs after it,
-        `zfr_tail`. Close the result, which keeps the encoder's rows for `score`."""
+        `zfr_tail`. `distinct`: `zfr_distinct`. Close the result, which keeps the encoder's rows for `score`."""
         audio = np.ascontiguousarray(audio, np.float32)
         lib, stream = self.lib, self.lib.zfr_stream(self.engine, beam, self.threads, live)
         lib.zfr_detail(stream, gap)
+        if distinct:
+            lib.zfr_distinct(stream)
         lib.zfr_push(self.engine, stream, _ptr(audio), len(audio))
         lib.zfr_finish(self.engine, stream)
         return Result(lib, stream, lib.zfr_text(self.engine, stream).decode())

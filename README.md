@@ -48,6 +48,7 @@ INT8 ONNX exports of icefall's Zipformer2 transducers with the "66M" layer sizes
 - **C and Android:** `src/zfr.h`. `zfr_open(path, threads)` runs from the model's file itself, which must not change meanwhile: to replace a model, write a new file and move it into place. Threads may share an engine, with a stream for each, which is also how to transcribe a long recording in parallel.
 - **Python, on Windows and Linux:** `python/zfr.py` calls the library through `ctypes`, and picks the AVX-VNNI build where the processor has it.
 - **More than the text:** after `zfr_detail`, `zfr_paths` also gives the paths that left the beam or came second, for alternatives to words, and for each token when it was emitted and how sure the model was of it. `zfr_score` tells how well given texts fit a part of the sound. The text stays the same.
+- **More alternatives:** `zfr_distinct` keeps the beam full of different texts, where the usual search may have fewer once it merges those that are equal. The text may then differ from that of a plain `zfr_stream`.
 - **A search of your own:** `zfr_encode`, `zfr_decoder` and `zfr_joiner` run the parts of the model one at a time.
 - **Browser:** `web/zfr.js` picks the right `.wasm` file. Run it in a worker. On a page with `crossOriginIsolated` it uses up to 4 threads, and otherwise one. Tested in Chromium and node, and not yet in Safari.
 - **Threads for one stream:** `--threads N`, or `threads` of `zfr_stream`. The text is the same with any number.
@@ -138,7 +139,7 @@ RUSTC_BOOTSTRAP=1 rustc -Zcrate-attr='feature(portable_simd)' -O -C target-cpu=x
 build/dump model.zfr sound.f32 build/d && python tests/parity.py BUNDLE_FOLDER sound.f32 build/d
 ```
 
-`tests/wer.py` compares word error rates with sherpa-onnx, `tests/abi.c` tests the C interface with two threads, `python tests/detail.py model.zfr sound.f32` compares `zfr_paths` and `zfr_score` with a plain search in Python over the parts, and `tools/bench.py` measures speed. `node --no-enable-avx-vnni --no-enable-avx-vnni-int8 tools/wasm.mjs --threads 4 model.zfr sound.f32` runs as a browser does on a processor without AVX-VNNI.
+`tests/wer.py` compares word error rates with sherpa-onnx, `tests/abi.c` tests the C interface with two threads, `python tests/detail.py model.zfr sound.f32` compares `zfr_paths` and `zfr_score`, with `zfr_distinct` and without, with a plain search in Python over the parts, and `tools/bench.py` measures speed. `node --no-enable-avx-vnni --no-enable-avx-vnni-int8 tools/wasm.mjs --threads 4 model.zfr sound.f32` runs as a browser does on a processor without AVX-VNNI.
 
 The output is not bit for bit that of sherpa-onnx. Dynamic quantization turns any difference in rounding into a change of 2 to 4% in the encoder's output, and ONNX Runtime changes as much by itself when its input gets noise of 10⁻⁵. The converter also rounds the large convolutions at the input to INT8. The Rattle, AVX2, AVX-VNNI and ARM builds give the same text. WebAssembly adds in a different order, so that a word may rarely differ.
 
