@@ -1,5 +1,5 @@
 #!/bin/bash
-# build.sh [rattle|x86|wasm|arm|android|calibrate]...: builds src/ into build/, all but the last by default.
+# build.sh [rattle|x86|wasm|arm|android|windows|calibrate]...: builds src/ into build/, all but the last two by default.
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p build
@@ -28,11 +28,18 @@ rattle() { # OUT ROOT, with a folder's sources and no network
         "app=/p/$2,core,alloc,std"
 }
 
+library() { # EXTENSION TARGET, for any computer with AVX2 and for those with AVX-VNNI
+    rust "zfr-avx2.$1" "$2" +avx2,+fma,+bmi2 src/lib.rs --crate-type cdylib
+    rust "zfr-vnni.$1" "$2" +avx2,+fma,+bmi2,+avxvnni src/lib.rs --crate-type cdylib
+}
+
 one() {
     case $1 in
     rattle) rattle zfr-rattle src/main.rs ;;
     x86) rust zfr-x86 x86_64-unknown-linux-gnu +avx2,+fma,+bmi2 src/main.rs
-         rust zfr-x86-vnni x86_64-unknown-linux-gnu +avx2,+fma,+bmi2,+avxvnni src/main.rs ;;
+         rust zfr-x86-vnni x86_64-unknown-linux-gnu +avx2,+fma,+bmi2,+avxvnni src/main.rs
+         library so x86_64-unknown-linux-gnu ;;
+    windows) library dll x86_64-pc-windows-gnu ;;
     wasm) for kind in "" -relaxed; do
               rust zfr$kind.wasm wasm32-unknown-unknown +simd128${kind:+,+relaxed-simd} src/lib.rs --crate-type cdylib &
               # With threads. The target is WASI's only for its std, and web/zfr.js gives what that imports.

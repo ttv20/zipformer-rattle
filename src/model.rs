@@ -57,7 +57,7 @@ impl Bytes {
         Ok(unsafe { Bytes::new(at.cast(), size, free) })
     }
 
-    #[cfg(feature = "rattle")]
+    #[cfg(any(feature = "rattle", not(unix)))]
     pub fn open(path: &str) -> Result<Bytes, String> {
         std::fs::read(path).map(Bytes::own).map_err(|e| format!("{}: {}", path, e))
     }

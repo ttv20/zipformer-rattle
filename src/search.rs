@@ -1,5 +1,6 @@
 //! The transducer's decoder and joiner, and the modified beam search of icefall and sherpa-onnx:
 //! at most one token for each frame.
+#![allow(dead_code)] // Only the library reads `Detail`.
 
 use crate::kern::{self, F, Linear, W, room};
 use crate::model::File;
@@ -13,14 +14,14 @@ pub struct Transducer {
     /// [dim, 4, 2]: a convolution over two tokens, in groups of four channels
     conv: Vec<f32>,
     decoder: Linear,
-    joiner: Linear,
-    extra: Option<Extra>,
+    pub(crate) joiner: Linear,
+    pub(crate) extra: Option<Extra>,
     pub tokens: Vec<String>,
     unknown: usize,
 }
 
 /// The adaptive models emit some frames twice. The second time a mask is added to the logits.
-struct Extra {
+pub(crate) struct Extra {
     first: Vec<f32>,
     first_bias: Vec<f32>,
     second: Vec<f32>,
@@ -30,40 +31,110 @@ struct Extra {
 }
 
 /// A token of a hypothesis, after those that came before it.
-struct Node {
-    before: usize,
-    token: u32,
+pub(crate) struct Node {
+    pub(crate) before: usize,
+    pub(crate) token: u32,
+    /// The encoder's row that emitted it, and with `Detail` also the step and how sure the model was of
+    /// this token, given that it emitted one: log p(token) - log(1 - p(blank)).
     frame: u32,
+    pub(crate) step: u32,
+    pub(crate) sure: f32,
 }
 
 #[derive(Clone)]
-struct Path {
+pub(crate) struct Path {
     /// Its last token, in `Search::nodes`, plus 1. 0 is the empty text.
-    node: usize,
+    pub(crate) node: usize,
     last: [i32; 2],
     length: usize,
     hash: u64,
-    score: f32,
+    pub(crate) score: f32,
+}
+
+impl Path {
+    /// What tells its text from others.
+    pub(crate) fn key(&self) -> (u64, usize) {
+        (self.hash, self.length)
+    }
+
+    /// What the paths are ranked by at the end.
+    pub(crate) fn rank(&self) -> f32 {
+        self.score / self.length as f32
+    }
+}
+
+/// What a search keeps on request, besides the paths of its beam.
+pub(crate) struct Detail {
+    /// How far below its step's best path a path may be, to be noted as it leaves the beam.
+    pub(crate) gap: f32,
+    pub(crate) rows: Vec<f32>,
+    /// The row of each step. The second step of a row has the mask.
+    pub(crate) steps: Vec<u32>,
+    /// The paths that left the beam, each with the step and the score of its best path. A text that left it
+    /// more than once is here with its highest score.
+    pub(crate) fell: HashMap<(u64, usize), (Path, u32, f32)>,
+    /// For each path of this step, the log of its odds of any token but blank, on the scale of the logits.
+    any: Vec<f32>,
 }
 
 pub struct Search {
     beam: usize,
-    nodes: Vec<Node>,
-    paths: Vec<Path>,
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) paths: Vec<Path>,
+    pub(crate) detail: Option<Detail>,
     /// The decoder's output for each pair of tokens so far.
     known: HashMap<(i32, i32), usize>,
-    outputs: Vec<f32>,
+    pub(crate) outputs: Vec<f32>,
     frame: u32,
-    joined: Vec<f32>,
-    logits: Vec<f32>,
-    q: Vec<kern::Q>,
-    team: Arc<Team>,
+    pub(crate) joined: Vec<f32>,
+    pub(crate) logits: Vec<f32>,
+    pub(crate) q: Vec<kern::Q>,
+    pub(crate) team: Arc<Team>,
 }
 
 /// log(e^a + e^b)
-fn log_add(a: f32, b: f32) -> f32 {
+pub(crate) fn log_add(a: f32, b: f32) -> f32 {
     let (top, low) = if a > b { (a, b) } else { (b, a) };
-    top + ((low - top) as f64).exp().ln_1p() as f32
+    if low == f32::NEG_INFINITY { top } else { top + ((low - top) as f64).exp().ln_1p() as f32 }
+}
+
+/// log(sum of e^x)
+pub(crate) fn log_sum(x: &[f32]) -> f32 {
+    let top = kern::max(x);
+    top + (kern::sum_exp(x, top) as f64).ln() as f32
+}
+
+fn add(paths: &mut Vec<Path>, path: Path) {
+    match paths.iter_mut().find(|o| o.key() == path.key()) {
+        Some(same) => same.score = log_add(same.score, path.score),
+        None => paths.push(path),
+    }
+}
+
+impl Search {
+    /// The path that goes on from path `at` / `vocab` with token `at` % `vocab`.
+    fn extend(&mut self, score: f32, at: usize, vocab: usize, unknown: usize) -> Path {
+        let mut path = self.paths[at / vocab].clone();
+        path.score = score;
+        let token = at % vocab;
+        if token != 0 && token != unknown {
+            let (step, sure) = match &self.detail {
+                Some(d) => (d.steps.len() as u32 - 1, self.logits[at] - d.any[at / vocab]),
+                None => (0, 0.0),
+            };
+            self.nodes.push(Node { before: path.node, token: token as u32, frame: self.frame, step, sure });
+            path.node = self.nodes.len();
+            path.last = [path.last[1], token as i32];
+            path.length += 1;
+            path.hash = (path.hash ^ token as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
+        }
+        path
+    }
+
+    /// Asks for `Detail`, before the first row.
+    pub fn detail(&mut self, gap: f32) {
+        self.detail = Some(Detail { gap, rows: Vec::new(), steps: Vec::new(), fell: HashMap::new(), any: Vec::new() });
+    }
 }
 
 impl Transducer {
@@ -93,6 +164,7 @@ impl Transducer {
             beam,
             nodes: Vec::new(),
             paths: vec![Path { node: 0, last: [-1, 0], length: 2, hash: 0, score: 0.0 }],
+            detail: None,
             known: HashMap::new(),
             outputs: Vec::new(),
             frame: 0,
@@ -104,7 +176,7 @@ impl Transducer {
     }
 
     /// Appends the decoder's output for two tokens, where a token below 0 stands for none.
-    fn decode(&self, last: [i32; 2], out: &mut Vec<f32>, q: &mut Vec<kern::Q>) {
+    pub(crate) fn decode(&self, last: [i32; 2], out: &mut Vec<f32>, q: &mut Vec<kern::Q>) {
         let dim = self.decoder.k;
         let mut x = vec![0f32; dim];
         for (t, token) in last.iter().enumerate() {
@@ -126,8 +198,29 @@ impl Transducer {
         self.decoder.run(&x, 1, &mut out[from..], q, &Team::new(1));
     }
 
+    /// Where `outputs` has the decoder's output for two tokens.
+    pub(crate) fn output(&self, last: [i32; 2], s: &mut Search) -> usize {
+        if let Some(at) = s.known.get(&(last[0], last[1])) {
+            return *at;
+        }
+        let at = s.outputs.len();
+        self.decode(last, &mut s.outputs, &mut s.q);
+        s.known.insert((last[0], last[1]), at);
+        at
+    }
+
+    /// The logits for pairs of a row and a decoder's output, whose tanh(sum) are in `joined`.
+    pub(crate) fn logits(&self, joined: &[f32], masked: bool, out: &mut [f32], q: &mut Vec<kern::Q>, team: &Team) {
+        self.joiner.run(joined, joined.len() / self.joiner.k, out, q, team);
+        if let (true, Some(e)) = (masked, &self.extra) {
+            for line in out.chunks_exact_mut(self.joiner.n) {
+                kern::zip(line, &e.mask, |a, b| a + b);
+            }
+        }
+    }
+
     /// Whether the frame is emitted twice.
-    fn twice(&self, e: &Extra, x: &[f32]) -> bool {
+    pub(crate) fn twice(&self, e: &Extra, x: &[f32]) -> bool {
         let hidden = e.first_bias.len();
         let mut h = e.first_bias.clone();
         for (i, v) in x.iter().enumerate() {
@@ -141,80 +234,89 @@ impl Transducer {
 
     /// Moves the search over the encoder's rows.
     pub fn run(&self, rows: &[f32], s: &mut Search) {
+        if let Some(d) = &mut s.detail {
+            d.rows.extend_from_slice(rows);
+        }
         for row in rows.chunks_exact(self.joiner.k) {
-            self.step(row, None, s);
+            self.step(row, false, s);
             if let Some(e) = &self.extra {
                 if self.twice(e, row) {
-                    self.step(row, Some(&e.mask), s);
+                    self.step(row, true, s);
                 }
             }
             s.frame += 1;
         }
     }
 
-    fn step(&self, row: &[f32], mask: Option<&Vec<f32>>, s: &mut Search) {
+    fn step(&self, row: &[f32], masked: bool, s: &mut Search) {
         let (dim, vocab, n) = (self.joiner.k, self.joiner.n, s.paths.len());
-        let joined = room(&mut s.joined, n * dim);
-        for (path, to) in s.paths.iter().zip(joined.chunks_exact_mut(dim)) {
-            let key = (path.last[0], path.last[1]);
-            let at = match s.known.get(&key) {
-                Some(at) => *at,
-                None => {
-                    let at = s.outputs.len();
-                    self.decode(path.last, &mut s.outputs, &mut s.q);
-                    s.known.insert(key, at);
-                    at
-                }
-            };
+        room(&mut s.joined, n * dim);
+        for p in 0..n {
+            let at = self.output(s.paths[p].last, s);
+            let to = &mut s.joined[p * dim..][..dim];
             to.copy_from_slice(row);
             kern::zip(to, &s.outputs[at..at + dim], |a, b| kern::tanh(a + b));
         }
         let logits = room(&mut s.logits, n * vocab);
-        self.joiner.run(joined, n, logits, &mut s.q, &s.team);
-        // The best `beam` ways to go on, best last.
+        self.logits(&s.joined[..n * dim], masked, logits, &mut s.q, &s.team);
+        if let Some(d) = &mut s.detail {
+            d.steps.push(s.frame);
+            d.any.clear();
+            d.any.extend(logits.chunks_exact(vocab).map(|line| log_sum(&line[1..])));
+        }
+        let gap = s.detail.as_ref().map(|d| d.gap);
+        // The best `beam` ways to go on, best last, and those of the rest that are above `low`.
         let mut best: Vec<(f32, usize)> = Vec::with_capacity(s.beam + 1);
-        let mut floor = f32::NEG_INFINITY;
-        for (p, line) in logits.chunks_exact_mut(vocab).enumerate() {
-            if let Some(mask) = mask {
-                kern::zip(line, mask, |a, b| a + b);
-            }
+        let mut rest: Vec<(f32, usize)> = Vec::new();
+        let (mut floor, mut low) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for (p, line) in logits.chunks_exact(vocab).enumerate() {
             let top = kern::max(line);
             let shift = s.paths[p].score - top - (kern::sum_exp(line, top) as f64).ln() as f32;
             for (c, chunk) in line.chunks(W).enumerate() {
                 // Most lanes are far below what the beam keeps already.
-                if chunk.len() == W && !F::from_slice(chunk).simd_gt(F::splat(floor - shift)).any() {
+                if chunk.len() == W && !F::from_slice(chunk).simd_gt(F::splat(low - shift)).any() {
                     continue;
                 }
                 for (i, v) in chunk.iter().enumerate() {
-                    let score = *v + shift;
-                    if score > floor || best.len() < s.beam {
-                        let at = best.partition_point(|b| b.0 < score);
-                        best.insert(at, (score, p * vocab + c * W + i));
-                        if best.len() > s.beam {
-                            best.remove(0);
-                        }
+                    let way = (*v + shift, p * vocab + c * W + i);
+                    if way.0 > floor || best.len() < s.beam {
+                        let at = best.partition_point(|b| b.0 < way.0);
+                        best.insert(at, way);
+                        let out = (best.len() > s.beam).then(|| best.remove(0));
                         if best.len() == s.beam {
                             floor = best[0].0;
                         }
+                        low = gap.map_or(floor, |g| floor.min(best[best.len() - 1].0 - g));
+                        rest.extend(out.filter(|o| o.0 > low));
+                    } else if way.0 > low {
+                        rest.push(way);
                     }
                 }
             }
         }
         let mut paths: Vec<Path> = Vec::with_capacity(best.len());
         for (score, at) in best.iter().rev() {
-            let mut path = s.paths[at / vocab].clone();
-            path.score = *score;
-            let token = at % vocab;
-            if token != 0 && token != self.unknown {
-                s.nodes.push(Node { before: path.node, token: token as u32, frame: s.frame });
-                path.node = s.nodes.len();
-                path.last = [path.last[1], token as i32];
-                path.length += 1;
-                path.hash = (path.hash ^ token as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
+            add(&mut paths, s.extend(*score, *at, vocab, self.unknown));
+        }
+        if let Some(gap) = gap {
+            let top = paths.iter().map(|p| p.score).fold(f32::NEG_INFINITY, f32::max);
+            rest.retain(|r| r.0 >= top - gap);
+            rest.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let mut fell: Vec<Path> = Vec::new();
+            for (score, at) in rest {
+                let path = s.extend(score, at, vocab, self.unknown);
+                // Another way to a text that the beam still has isn't an alternative to it.
+                if !paths.iter().any(|p| p.key() == path.key()) {
+                    add(&mut fell, path);
+                }
             }
-            match paths.iter_mut().find(|o| o.hash == path.hash && o.length == path.length) {
-                Some(same) => same.score = log_add(same.score, path.score),
-                None => paths.push(path),
+            if let Some(d) = &mut s.detail {
+                let step = d.steps.len() as u32 - 1;
+                for path in fell {
+                    if d.fell.get(&path.key()).is_none_or(|old| old.0.score < path.score) {
+                        d.fell.insert(path.key(), (path, step, top));
+                    }
+                }
             }
         }
         s.paths = paths;
@@ -222,10 +324,9 @@ impl Transducer {
 
     /// The best path's tokens, each with the frame of 40 ms that emitted it.
     pub fn best(&self, s: &Search) -> Vec<(usize, u32)> {
-        let score = |p: &Path| p.score / p.length as f32;
         let mut top = &s.paths[0];
         for p in &s.paths {
-            if score(p) > score(top) {
+            if p.rank() > top.rank() {
                 top = p;
             }
         }

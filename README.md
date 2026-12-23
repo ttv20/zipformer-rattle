@@ -1,6 +1,6 @@
 # zipformer-rattle
 
-A small, fast engine that runs [Zipformer2](https://arxiv.org/abs/2310.11230) transducer speech recognition models from [icefall](https://github.com/k2-fsa/icefall): sound in, text out. It needs no ONNX Runtime, no sherpa-onnx and no other library. One source in `src/` compiles for computers, Android and browsers.
+A small, fast engine that runs [Zipformer2](https://arxiv.org/abs/2310.11230) transducer speech recognition models from [icefall](https://github.com/k2-fsa/icefall): sound in, text out. It needs no ONNX Runtime, no sherpa-onnx and no other library. One source in `src/` compiles for Linux, Windows, Android and browsers.
 
 - **Small:** about 0.5 MB as an Android library and 0.25 MB as WebAssembly.
 - **Fast:** 2.5 to 3 times as fast as sherpa-onnx on one thread in the measurements below, and it loads a model in about 10 ms.
@@ -32,20 +32,32 @@ INT8 ONNX exports of icefall's Zipformer2 transducers with the "66M" layer sizes
 | For | Command | Makes | Compiler |
 |---|---|---|---|
 | Linux, x86-64 with AVX2 | `./build.sh rattle` | `build/zfr-rattle` | Rattle |
-| Linux, x86-64, also with AVX-VNNI | `./build.sh x86` | `build/zfr-x86`, `build/zfr-x86-vnni` | rustc |
+| Linux, x86-64, also with AVX-VNNI | `./build.sh x86` | `build/zfr-x86`, `build/zfr-x86-vnni`, and the libraries `build/zfr-avx2.so`, `build/zfr-vnni.so` | rustc |
+| Windows, x86-64, the same two | `./build.sh windows`, or `build.ps1` on Windows | `build/zfr-avx2.dll`, `build/zfr-vnni.dll` | rustc |
 | Browsers | `./build.sh wasm` | `build/zfr.wasm`, `build/zfr-relaxed.wasm`, and both with `-threads` | rustc |
 | Android, arm64 with `dotprod` | `./build.sh android` | `build/libzfr.so` | rustc |
 | Linux, arm64 with `dotprod` | `./build.sh arm` | `build/zfr-arm` | rustc |
 
 - **rustc:** built with 1.100.1. `std::simd` is unstable, so the script sets `RUSTC_BOOTSTRAP=1`, and other versions may need changes. Add the targets that you want: `rustup target add wasm32-unknown-unknown wasm32-wasip1-threads aarch64-linux-android aarch64-unknown-linux-musl`.
+- **Windows:** the target is `x86_64-pc-windows-gnu`, and MSVC isn't needed. On Windows, `powershell -ExecutionPolicy Bypass -File build.ps1` links with the MinGW that rustup brings. From Linux, `./build.sh windows` needs the `mingw-w64` package. The DLLs need nothing but Windows 10 or later. A `.zfr` file is read into memory there, and not mapped.
 - **Android:** set `ANDROID_NDK` to the NDK's folder (built with 27.1).
 - **Rattle:** put the compiler at `.toolchain/rattle/rattle` and its standard library's sources (`rattle/library` in its repository) at `.toolchain/rattle/lib`. Built with commit `3237c1496`. The script runs it in a sandbox, so it also needs `bwrap`.
 
 ## Using it
 
 - **C and Android:** `src/zfr.h`. `zfr_open(path)` runs from the model's file itself, which must not change meanwhile: to replace a model, write a new file and move it into place. Threads may share an engine, with a stream for each, which is also how to transcribe a long recording in parallel.
+- **Python, on Windows and Linux:** `python/zfr.py` calls the library through `ctypes`, and picks the AVX-VNNI build where the processor has it.
+- **More than the text:** after `zfr_detail`, `zfr_paths` also gives the paths that left the beam or came second, for alternatives to words, and for each token when it was emitted and how sure the model was of it. `zfr_score` tells how well given texts fit a part of the sound. The text stays the same.
+- **A search of your own:** `zfr_encode`, `zfr_decoder` and `zfr_joiner` run the parts of the model one at a time.
 - **Browser:** `web/zfr.js` picks the right `.wasm` file. Run it in a worker. On a page with `crossOriginIsolated` it uses up to 4 threads, and otherwise one. Tested in Chromium and node, and not yet in Safari.
 - **Threads for one stream:** `--threads N`, or `threads` of `zfr_stream`. The text is the same with any number.
+
+```python
+z = Zfr('model.zfr')
+r = z.search(np.concatenate([samples, np.zeros(8000)]))  # with half a second of silence
+tokens, steps, sure = r.path(0)                          # the text's; r.path(1) and on are the others
+z.score(r, 10, 20, (-1, 0), [[5, 7], [5, 9]])            # log P(steps 10 to 19 | tokens) of each
+```
 
 ```js
 const engine = await Zfr.load(await fetch('model.zfp'), wasm => fetch(wasm))
@@ -125,7 +137,7 @@ RUSTC_BOOTSTRAP=1 rustc -Zcrate-attr='feature(portable_simd)' -O -C target-cpu=x
 build/dump model.zfr sound.f32 build/d && python tests/parity.py BUNDLE_FOLDER sound.f32 build/d
 ```
 
-`tests/wer.py` compares word error rates with sherpa-onnx, `tests/abi.c` tests the C interface with two threads, and `tools/bench.py` measures speed.
+`tests/wer.py` compares word error rates with sherpa-onnx, `tests/abi.c` tests the C interface with two threads, `python tests/detail.py model.zfr sound.f32` compares `zfr_paths` and `zfr_score` with a plain search in Python over the parts, and `tools/bench.py` measures speed.
 
 The output is not bit for bit that of sherpa-onnx. Dynamic quantization turns any difference in rounding into a change of 2 to 4% in the encoder's output, and ONNX Runtime changes as much by itself when its input gets noise of 10⁻⁵. The converter also rounds the large convolutions at the input to INT8. The Rattle, AVX2, AVX-VNNI and ARM builds give the same text. WebAssembly adds in a different order, so that a word may rarely differ.
 

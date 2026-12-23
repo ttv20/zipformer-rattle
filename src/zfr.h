@@ -20,6 +20,41 @@ void zfr_finish(const zfr_engine *, zfr_handle *);
 const char *zfr_text(const zfr_engine *, zfr_handle *); // lives until the stream's next call
 void zfr_end(zfr_handle *);
 void zfr_unload(zfr_engine *);
+
+// What the search saw besides the text. Tokens are numbers in the model's vocabulary. A step of the search is
+// a row of 40 ms, and an adaptive model takes a second step over some rows.
+typedef struct zfr_paths_t {
+    size_t count;          // paths: those that the search ended with, best first, so that path 0 is the text,
+    size_t finals;         //     which are `finals`, and then those that left the beam on the way, in order of time.
+                           //     Each text comes once, from where its score was highest
+    const uint32_t *start; // [count + 1] path i has the tokens start[i] to start[i + 1] of the arrays below
+    const float *score;    // [count] the log probability of the path,
+    const uint32_t *step;  // [count]     after this step, at which it left the beam (the last one for the final paths),
+    const float *best;     // [count]     and that of the most probable path after the same step (of path 0 for the final paths)
+    const uint32_t *token;
+    const uint32_t *at;    // the step that emitted the token
+    const float *sure;     // log p(token) - log(1 - p(blank)) there: which token it was, given that there was one
+    size_t steps;
+    const uint32_t *row;   // [steps] the row of each step, twice for a row with two steps
+} zfr_paths_t;
+void zfr_detail(zfr_handle *, float gap); // call before the first zfr_push; notes paths that leave the beam within `gap` of the best
+const zfr_paths_t *zfr_paths(zfr_handle *); // lives until the next zfr_paths or zfr_end; needs zfr_detail
+// log P(sound of the steps from..to-1 | text) for each of n texts, over all the ways to place the tokens, at most
+// one on a step. a and b are the two tokens before (-1, 0 at the start of the sound). `tokens` has the texts one
+// after another, and `counts` their lengths. -infinity if a text has more tokens than there are steps.
+void zfr_score(const zfr_engine *, zfr_handle *, size_t from, size_t to, int32_t a, int32_t b,
+               const int32_t *tokens, const size_t *counts, size_t n, float *out);
+
+// The parts one at a time, for a search of one's own over a whole recording.
+typedef struct zfr_parts_t zfr_parts_t; // buffers and threads, for one caller at a time
+zfr_parts_t *zfr_parts(const zfr_engine *, size_t threads);
+void zfr_dims(const zfr_engine *, size_t *k, size_t *vocab);
+const float *zfr_encode(const zfr_engine *, zfr_parts_t *, const float *samples, size_t count, size_t *n); // n rows of k, until the next call
+bool zfr_twice(const zfr_engine *, const float *row); // whether an adaptive model takes a second step over the row, masked
+void zfr_decoder(const zfr_engine *, zfr_parts_t *, int32_t a, int32_t b, float *out); // k numbers for the last two tokens, -1 for none
+void zfr_joiner(const zfr_engine *, zfr_parts_t *, const float *rows, const float *decoders, size_t n, bool masked, float *out); // n x vocab logits
+void zfr_parts_end(zfr_parts_t *);
+bool zfr_has_vnni(void); // x86-64 only: whether the build with AVX-VNNI runs on this computer
 #ifdef __cplusplus
 }
 #endif

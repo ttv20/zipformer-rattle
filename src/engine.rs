@@ -9,9 +9,9 @@ use crate::team::Team;
 use std::sync::Arc;
 
 pub struct Engine {
-    encoder: Encoder,
-    transducer: Transducer,
-    fbank: Fbank,
+    pub(crate) encoder: Encoder,
+    pub(crate) transducer: Transducer,
+    pub(crate) fbank: Fbank,
 }
 
 pub struct Stream {
@@ -24,7 +24,7 @@ pub struct Stream {
     /// Which of the encoder's modes.
     mode: usize,
     state: State,
-    search: Search,
+    pub(crate) search: Search,
     team: Arc<Team>,
 }
 
@@ -36,7 +36,7 @@ impl Engine {
     }
 
     /// The mode that streams, or the one that doesn't, or the only one that the file has.
-    fn mode(&self, live: bool) -> usize {
+    pub(crate) fn mode(&self, live: bool) -> usize {
         self.encoder.modes.iter().position(|m| (m.chunk > 0) == live).unwrap_or(0)
     }
 

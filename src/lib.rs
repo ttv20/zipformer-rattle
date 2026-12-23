@@ -1,4 +1,4 @@
-//! The engine as a C library, for WebAssembly and Android. rustc builds this one: Rattle has no
+//! The engine as a C library, for WebAssembly, Android, Windows and Linux. rustc builds this one: Rattle has no
 //! `cdylib` and compiles for x86-64 Linux only.
 //!
 //!     engine = zfr_open(path, threads), or model = zfr_alloc(size), fill it,
@@ -8,12 +8,16 @@
 //!     zfr_push(engine, stream, samples, count) ...; zfr_finish(engine, stream)
 //!     text = zfr_text(engine, stream), a UTF-8 string that ends in 0 and lives until the next call
 //!     zfr_end(stream); zfr_unload(engine)
+//!
+//! `detail.rs` adds what the search saw besides the text, and `parts.rs` the parts for a search of one's own.
 
+mod detail;
 mod encoder;
 mod engine;
 mod fbank;
 mod kern;
 mod model;
+mod parts;
 mod search;
 mod team;
 mod unpack;
@@ -23,6 +27,7 @@ use engine::{Engine, Stream};
 pub struct Handle {
     stream: Stream,
     text: Vec<u8>,
+    paths: Option<detail::Held>,
 }
 
 /// Whether this file's INT8 product is exact on this computer.
@@ -61,7 +66,7 @@ pub unsafe extern "C" fn zfr_load(at: *mut u8, size: usize, threads: usize) -> *
 ///
 /// # Safety
 /// `path` ends in 0, and nobody changes the file until the engine's end.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zfr_open(path: *const std::ffi::c_char, threads: usize) -> *mut Engine {
     let path = unsafe { std::ffi::CStr::from_ptr(path) }.to_string_lossy();
@@ -72,7 +77,7 @@ pub unsafe extern "C" fn zfr_open(path: *const std::ffi::c_char, threads: usize)
 ///
 /// # Safety
 /// Both paths end in 0.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zfr_unpack(from: *const std::ffi::c_char, to: *const std::ffi::c_char) -> bool {
     let path = |p| unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy();
@@ -97,7 +102,7 @@ pub unsafe extern "C" fn zfr_tail(engine: *const Engine, live: bool) -> f32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zfr_stream(engine: *const Engine, beam: usize, threads: usize, live: bool) -> *mut Handle {
     let stream = unsafe { &*engine }.stream(beam.max(1), threads, live);
-    Box::into_raw(Box::new(Handle { stream, text: Vec::new() }))
+    Box::into_raw(Box::new(Handle { stream, text: Vec::new(), paths: None }))
 }
 
 /// # Safety
