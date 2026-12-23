@@ -1,10 +1,10 @@
-// wasm.mjs [--plain] [--live] [--threads N] [--repeat N] MODEL.zfr SOUND.f32...: transcribes with the .wasm files in build/, like the zfr command.
+// wasm.mjs [--plain] [--live] [--threads N] [--repeat N] [--base MODEL] MODEL.zfr SOUND.f32...: transcribes with the .wasm files in build/, like the zfr command.
 import { openAsBlob } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import * as node from 'node:worker_threads'
 import { Zfr } from '../web/zfr.js'
 const args = process.argv.slice(2), take = (name, n) => { const i = args.indexOf(name); return i < 0 ? [] : args.splice(i, n) }
-const plain = take('--plain', 1).length, live = take('--live', 1).length > 0, repeat = +(take('--repeat', 2)[1] ?? 1), threads = +(take('--threads', 2)[1] ?? 1), [model, ...sounds] = args
+const plain = take('--plain', 1).length, live = take('--live', 1).length > 0, repeat = +(take('--repeat', 2)[1] ?? 1), threads = +(take('--threads', 2)[1] ?? 1), base = take('--base', 2)[1], [model, ...sounds] = args
 // A browser's Worker, out of node's.
 globalThis.Worker = class {
   constructor(url) {
@@ -21,7 +21,7 @@ globalThis.Worker = class {
 let used
 const get = name => readFile(new URL('../build/' + (used = plain ? name.replace('-relaxed', '') : name), import.meta.url))
 const loading = performance.now()
-const engine = await Zfr.load(await openAsBlob(model), get, threads)
+const engine = await Zfr.load(await openAsBlob(model), get, threads, base && await openAsBlob(base))
 console.error(`loaded in ${(performance.now() - loading).toFixed(0)} ms`)
 for (const path of sounds) {
   const d = await readFile(path), x = new Float32Array(d.buffer.slice(d.byteOffset, d.byteOffset + d.length))

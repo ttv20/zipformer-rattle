@@ -10,6 +10,7 @@
 //!     zfr_end(stream); zfr_unload(engine)
 //!
 //! `detail.rs` adds what the search saw besides the text, and `parts.rs` the parts for a search of one's own.
+#![cfg_attr(target_feature = "fp16", feature(f16, stdarch_neon_f16))]
 
 mod detail;
 mod encoder;
@@ -57,10 +58,24 @@ pub unsafe extern "C" fn zfr_free(at: *mut u8, size: usize) {
 ///
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zfr_load(at: *mut u8, size: usize, threads: usize) -> *mut Engine {
+    handle(Engine::new(unsafe { bytes(at, size) }, threads))
+}
+
+unsafe fn bytes(at: *mut u8, size: usize) -> model::Bytes {
     unsafe fn free(at: *mut u8, size: usize) {
         unsafe { zfr_free(at, size) }
     }
-    handle(Engine::new(unsafe { model::Bytes::new(at, size, free) }, threads))
+    unsafe { model::Bytes::new(at, size, free) }
+}
+
+/// The same for a small file that was made over another model, `base`, whose bytes go back at once, too.
+///
+/// # Safety
+/// As in `zfr_load`, for both.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zfr_load_over(base: *mut u8, length: usize, at: *mut u8, size: usize, threads: usize) -> *mut Engine {
+    let (base, small) = unsafe { (bytes(base, length), bytes(at, size)) };
+    handle(small.whole(Some(base), threads).and_then(|m| Engine::new(m, threads)))
 }
 
 /// The same for a file, whose pages stay the system's: they count as its cache, not as memory of the app.
@@ -74,15 +89,25 @@ pub unsafe extern "C" fn zfr_open(path: *const std::ffi::c_char, threads: usize)
     handle(model::Bytes::open(&path).and_then(|m| Engine::new(m, threads)))
 }
 
-/// Writes the file that `zfr_open` runs from, out of a small one. Says whether it could.
+/// Writes the file that `zfr_open` runs from, out of a small one. Says whether it could. `base` is the model, of
+/// either kind, that the small file was made over, or null.
 ///
 /// # Safety
-/// Both paths end in 0.
+/// The paths end in 0.
+#[cfg(any(unix, windows))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zfr_unpack_over(from: *const std::ffi::c_char, base: *const std::ffi::c_char, to: *const std::ffi::c_char) -> bool {
+    let path = |p| unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy();
+    let base = (!base.is_null()).then(|| path(base));
+    model::unpacked(&path(from), base.as_deref(), &path(to)).is_ok()
+}
+
+/// # Safety
+/// As in `zfr_unpack_over`.
 #[cfg(any(unix, windows))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zfr_unpack(from: *const std::ffi::c_char, to: *const std::ffi::c_char) -> bool {
-    let path = |p| unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy();
-    model::unpacked(&path(from), &path(to)).is_ok()
+    unsafe { zfr_unpack_over(from, std::ptr::null(), to) }
 }
 
 fn handle(engine: Result<Engine, String>) -> *mut Engine {

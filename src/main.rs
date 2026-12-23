@@ -1,7 +1,8 @@
 //! zfr MODEL.zfr [--live] [--beam N] [--threads N] [--tail SECONDS] [--repeat N] [--times] SOUND...
-//! zfr --unpack SMALL.zfp MODEL.zfr
+//! zfr --unpack SMALL.zfp MODEL.zfr [BASE]
 //!
 //! Transcribes WAV files at 16 kHz, or raw little-endian f32 samples in files that end in .f32.
+#![cfg_attr(target_feature = "fp16", feature(f16, stdarch_neon_f16))]
 
 mod encoder;
 mod engine;
@@ -58,8 +59,8 @@ fn number<T: std::str::FromStr>(name: &str, value: Option<String>) -> Result<T, 
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.len() == 3 && args[0] == "--unpack" {
-        return model::unpacked(&args[1], &args[2]);
+    if (3..=4).contains(&args.len()) && args[0] == "--unpack" {
+        return model::unpacked(&args[1], args.get(3).map(|a| a.as_str()), &args[2]);
     }
     let (mut beam, mut threads, mut tail, mut repeat, mut live, mut times) = (4usize, 1usize, None, 1usize, false, false);
     let mut files: Vec<String> = Vec::new();

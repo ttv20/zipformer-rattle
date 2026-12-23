@@ -85,7 +85,7 @@ pub(crate) struct Detail {
     pub(crate) steps: Vec<u32>,
     /// The paths that left the beam. A text that left it more than once is here with its highest score.
     pub(crate) fell: HashMap<(u64, usize), Fell>,
-    /// For each path of this step, the log of its odds of any token but blank, on the scale of the logits.
+    /// For each row of `logits`, the log of its odds of any token but blank, on the scale of the logits.
     any: Vec<f32>,
 }
 
@@ -102,6 +102,8 @@ pub struct Search {
     pub(crate) outputs: Vec<f32>,
     frame: u32,
     pub(crate) joined: Vec<f32>,
+    /// For each path, which row of `logits` is its own. Paths with the same last two tokens share one.
+    lines: Vec<usize>,
     pub(crate) logits: Vec<f32>,
     pub(crate) q: Vec<linear::Q>,
     pub(crate) team: Arc<Team>,
@@ -140,7 +142,10 @@ impl Search {
         let token = at % vocab;
         if token != 0 && token != unknown {
             let (step, sure) = match &self.detail {
-                Some(d) => (d.steps.len() as u32 - 1, self.logits[at] - d.any[at / vocab]),
+                Some(d) => {
+                    let line = self.lines[at / vocab];
+                    (d.steps.len() as u32 - 1, self.logits[line * vocab + token] - d.any[line])
+                }
                 None => (0, 0.0),
             };
             self.nodes.push(Node { before: path.node, token: token as u32, frame: self.frame, step, sure });
@@ -199,6 +204,7 @@ impl Transducer {
             outputs: Vec::new(),
             frame: 0,
             joined: Vec::new(),
+            lines: Vec::new(),
             logits: Vec::new(),
             q: Vec::new(),
             team,
@@ -279,16 +285,25 @@ impl Transducer {
     }
 
     fn step(&self, row: &[f32], masked: bool, s: &mut Search) {
-        let (dim, vocab, n) = (self.joiner.k, self.joiner.n, s.paths.len());
+        let (dim, vocab) = (self.joiner.k, self.joiner.n);
         // So that a stream of hours doesn't grow.
         if s.known.len() > KNOWN {
             s.known.clear();
             s.outputs.clear();
         }
-        room(&mut s.joined, n * dim);
-        for p in 0..n {
-            let at = self.output(s.paths[p].last, s);
-            join(row, &s.outputs[at..at + dim], &mut s.joined[p * dim..][..dim]);
+        room(&mut s.joined, s.paths.len() * dim);
+        s.lines.clear();
+        let mut n = 0;
+        for p in 0..s.paths.len() {
+            let last = s.paths[p].last;
+            if let Some(same) = s.paths[..p].iter().position(|o| o.last == last) {
+                s.lines.push(s.lines[same]);
+                continue;
+            }
+            let at = self.output(last, s);
+            join(row, &s.outputs[at..at + dim], &mut s.joined[n * dim..][..dim]);
+            s.lines.push(n);
+            n += 1;
         }
         let logits = room(&mut s.logits, n * vocab);
         self.logits(&s.joined[..n * dim], masked, logits, &mut s.q, &s.team);
@@ -303,9 +318,13 @@ impl Transducer {
         let mut best: Vec<(f32, usize)> = Vec::with_capacity(keep + 1);
         let mut rest: Vec<(f32, usize)> = Vec::new();
         let (mut floor, mut low) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
-        for (p, line) in logits.chunks_exact(vocab).enumerate() {
+        let all: Vec<(f32, f32)> = logits.chunks_exact(vocab).map(|line| {
             let top = kern::max(line);
-            let shift = s.paths[p].score - top - (kern::sum_exp(line, top) as f64).ln() as f32;
+            (top, (kern::sum_exp(line, top) as f64).ln() as f32)
+        }).collect();
+        for (p, line) in s.lines.iter().enumerate() {
+            let (line, (top, sum)) = (&logits[line * vocab..][..vocab], all[*line]);
+            let shift = s.paths[p].score - top - sum;
             for (c, chunk) in line.chunks(W).enumerate() {
                 // Most lanes are far below what the beam keeps already.
                 if chunk.len() == W && !F::from_slice(chunk).simd_gt(F::splat(low - shift)).any() {

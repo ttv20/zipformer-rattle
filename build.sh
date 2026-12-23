@@ -47,8 +47,8 @@ one() {
                   -C link-arg=--max-memory=4294967296 -A warnings &
           done
           for p in $(jobs -p); do wait "$p"; done ;;
-    arm) rust zfr-arm aarch64-unknown-linux-musl +neon,+dotprod src/main.rs -C linker=rust-lld ;;
-    android) rust libzfr.so aarch64-linux-android +neon,+dotprod src/lib.rs --crate-type cdylib \
+    arm) rust zfr-arm aarch64-unknown-linux-musl +neon,+dotprod,+fp16 src/main.rs -C linker=rust-lld ;;
+    android) rust libzfr.so aarch64-linux-android +neon,+dotprod,+fp16 src/lib.rs --crate-type cdylib \
           -C linker="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang" -C link-arg=-Wl,-z,max-page-size=16384 ;;
     calibrate) rust zfr-calibrate x86_64-unknown-linux-gnu +avx2,+fma,+bmi2,+avxvnni src/main.rs --cfg 'feature="calibrate"' ;;
     *) echo "unknown target $1" >&2; exit 1 ;;

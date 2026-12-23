@@ -4,6 +4,7 @@
 //! `W` frames go through the transform at once, one in each lane.
 
 use crate::kern::{F, Fuse, W};
+use crate::team::{Shared, Team};
 
 pub const BANDS: usize = 80;
 const FRAME: usize = 400;
@@ -60,15 +61,27 @@ impl Fbank {
 
     /// Appends frames `from..to` to `out`. `x` starts at sample `base`, and ends the recording if a
     /// frame reaches past it: there, and before sample 0, the sound is mirrored.
-    pub fn run(&self, x: &[f32], base: usize, from: usize, to: usize, out: &mut Vec<f32>) {
+    pub fn run(&self, x: &[f32], base: usize, from: usize, to: usize, out: &mut Vec<f32>, team: &Team) {
+        const PART: usize = 32;
+        let (had, n) = (out.len(), to - from);
+        out.resize(had + n * BANDS, 0.0);
+        let all = Shared::new(&mut out[had..]);
+        team.run(n.div_ceil(PART), &|i, _| {
+            let (a, n) = (i * PART, PART.min(n - i * PART));
+            // SAFETY: each frame has one task.
+            self.part(x, base, from + a, unsafe { all.part(a * BANDS, n * BANDS) });
+        });
+    }
+
+    /// The frames from `from` that fill `out`.
+    fn part(&self, x: &[f32], base: usize, from: usize, out: &mut [f32]) {
         let end = (base + x.len()) as isize;
         let zero = F::splat(0.0);
         let mut samples = [[0f32; W]; FRAME];
         let (mut re, mut im) = ([zero; HALF], [zero; HALF]);
         let mut power = [zero; HALF];
-        let mut f = from;
-        while f < to {
-            let lanes = W.min(to - f);
+        for (g, out) in out.chunks_mut(W * BANDS).enumerate() {
+            let (f, lanes) = (from + g * W, out.len() / BANDS);
             for lane in 0..lanes {
                 let first = ((f + lane) * SHIFT) as isize - EARLY as isize;
                 for (i, s) in samples.iter_mut().enumerate() {
@@ -121,8 +134,6 @@ impl Fbank {
                 let (r, i) = (er + or * c - oi * s, ei + or * s + oi * c);
                 power[k] = r * r + i * i;
             }
-            let base = out.len();
-            out.resize(base + lanes * BANDS, 0.0);
             for (b, (first, weights)) in self.bands.iter().enumerate() {
                 let mut all = zero;
                 for (w, p) in weights.iter().zip(&power[*first..]) {
@@ -130,10 +141,9 @@ impl Fbank {
                 }
                 for (lane, v) in all.to_array().iter().take(lanes).enumerate() {
                     // Libraries differ in the last bit of an f32's logarithm, and so would the builds' texts.
-                    out[base + lane * BANDS + b] = (v.max(f32::EPSILON) as f64).ln() as f32;
+                    out[lane * BANDS + b] = (v.max(f32::EPSILON) as f64).ln() as f32;
                 }
             }
-            f += lanes;
         }
     }
 }

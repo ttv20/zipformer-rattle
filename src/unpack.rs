@@ -8,10 +8,14 @@
 //!        each `CHUNK`, and the chunks. A code times the step is the number. A matrix has the codes alone.
 //!     3  as one f32, for all of its places
 //!     4  not at all: the sums of the matrix's columns
+//!     5  as codes that go by what another model, the base, has in the same place of a matrix of this name:
+//!        u32 Adler-32 of the base's sums for it, i16 lowest code, u8 tables - 1, and for each table u8 which
+//!        code of the base it is for, u8 its first code, u8 how many, u16 how often each comes in 4096; then
+//!        the chunks as above. What pads the last one is from the first table.
 //! and at the end the 12 bytes that `model::intact` reads, here for all that is before them.
 
 use crate::linear::PANEL;
-use crate::model::{Tensor, table, word};
+use crate::model::{Tensor, adler, table, word};
 use crate::team::{Shared, Team};
 
 /// The codes that one part of the stream holds, for the threads to share.
@@ -27,18 +31,19 @@ fn float(d: &[u8], at: usize) -> f32 {
     f32::from_bits(word(d, at) as u32)
 }
 
-/// A range coder with tables (rANS). Gives `put` each code's place and number.
-fn decode(d: &[u8], codes: &[u32], n: usize, mut put: impl FnMut(usize, u32)) {
+/// A range coder with tables (rANS). `of` tells which table a place takes. Gives `put` each code's place and number.
+#[inline(always)]
+fn decode(d: &[u8], codes: &[u32], n: usize, of: impl Fn(usize) -> usize, mut put: impl FnMut(usize, u32)) {
     let mut x = [0u32; LANES];
     for (i, x) in x.iter_mut().enumerate() {
         *x = word(d, 4 * i) as u32;
     }
-    let codes: &[u32; 4096] = codes.try_into().unwrap();
     let mut at = 4 * LANES;
     let mut i = 0;
     while i < n {
         for (lane, x) in x.iter_mut().enumerate() {
-            let e = codes[(*x & 4095) as usize];
+            let table = if i + lane < n { of(i + lane) } else { 0 };
+            let e = codes[table * 4096 + (*x & 4095) as usize];
             let next = ((e >> 12) & 4095).wrapping_mul(*x >> 12).wrapping_add(e & 4095);
             if i + lane < n {
                 put(i + lane, e >> 24);
@@ -55,7 +60,17 @@ fn decode(d: &[u8], codes: &[u32], n: usize, mut put: impl FnMut(usize, u32)) {
     }
 }
 
-pub fn unpack(d: &[u8], threads: usize) -> Result<Vec<u8>, String> {
+/// Appends the table of one distribution, of codes from `first`, and gives where its numbers end. They start at `at`.
+fn shares(d: &[u8], at: usize, first: usize, count: usize, all: &mut Vec<u32>) -> usize {
+    for code in 0..count {
+        let often = half(d, at + 2 * code);
+        all.extend((0..often).map(|i| ((first + code) as u32) << 24 | often << 12 | i));
+    }
+    at + 2 * count
+}
+
+/// `base` is the model that a file with codes of kind 5 was made from, as a .zfr file.
+pub fn unpack(d: &[u8], base: Option<&[u8]>, threads: usize) -> Result<Vec<u8>, String> {
     let cut = || "the model is cut short".to_string();
     if d.len() < 1 << 16 {
         return Err(cut());
@@ -75,8 +90,10 @@ pub fn unpack(d: &[u8], threads: usize) -> Result<Vec<u8>, String> {
         }
         parts.push((t, d[at], &d[word(d, at + 1)..][..word(d, at + 5)]));
     }
-    // Each code's share of 4096, for each tensor that has codes, and the tasks: tensor, chunk, bytes.
-    let mut codes: Vec<Vec<u32>> = Vec::new();
+    let known = base.map_or(Ok(Vec::new()), table)?;
+    // For each tensor that has codes: each code's share of 4096, by table, and the table for each code of the base,
+    // with the base's codes. And the tasks: tensor, chunk, codes, bytes.
+    let mut codes: Vec<(Vec<u32>, [u8; 256], &[u8])> = Vec::new();
     let mut tasks: Vec<(usize, usize, usize, &[u8])> = Vec::new();
     for (i, (t, how, from)) in parts.iter().enumerate() {
         let to = &mut out[t.at..t.at + t.size];
@@ -89,27 +106,36 @@ pub fn unpack(d: &[u8], threads: usize) -> Result<Vec<u8>, String> {
                     to.copy_from_slice(&(if h >> 15 == 1 { -v } else { v }).to_le_bytes());
                 }
             }
-            2 => {
-                let count = half(from, 6) as usize;
-                let mut all = Vec::with_capacity(4096);
-                for code in 0..count {
-                    let often = half(from, 8 + 2 * code);
-                    for i in 0..often {
-                        all.push((code as u32) << 24 | often << 12 | i);
+            2 | 5 => {
+                let (mut all, mut which, mut other): (Vec<u32>, [u8; 256], &[u8]) = (Vec::new(), [0; 256], &[]);
+                let sizes = if *how == 2 {
+                    shares(from, 8, 0, half(from, 6) as usize, &mut all)
+                } else {
+                    let of = |name: &str| known.iter().find(|b| b.name == name).map(|b| &base.unwrap()[b.at..b.at + b.size]);
+                    let sums = t.name.strip_suffix("w").and_then(|name| of(&format!("{}sums", name)));
+                    other = match (of(&t.name), sums) {
+                        (Some(w), Some(sums)) if w.len() == t.size && adler(sums) as usize == word(from, 0) => w,
+                        _ => return Err("this small file needs the model that it was made from".to_string()),
+                    };
+                    let mut at = 7;
+                    for table in 0..=from[6] {
+                        which[from[at] as usize] = table;
+                        at = shares(from, at + 3, from[at + 1] as usize, from[at + 2] as usize, &mut all);
                     }
-                }
-                if all.len() != 4096 {
+                    at
+                };
+                if all.len() != 4096 * if *how == 5 { 1 + from[6] as usize } else { 1 } {
                     return Err(cut());
                 }
                 let n = if t.kind == 1 { t.size } else { t.size / 4 };
                 let chunks = n.div_ceil(CHUNK);
-                let mut at = 8 + 2 * count + 4 * chunks;
+                let mut at = sizes + 4 * chunks;
                 for chunk in 0..chunks {
-                    let size = word(from, 8 + 2 * count + 4 * chunk);
+                    let size = word(from, sizes + 4 * chunk);
                     tasks.push((i, chunk, codes.len(), &from[at..at + size]));
                     at += size;
                 }
-                codes.push(all);
+                codes.push((all, which, other));
             }
             3 => to.chunks_exact_mut(4).for_each(|v| v.copy_from_slice(from)),
             _ => {}
@@ -120,17 +146,25 @@ pub fn unpack(d: &[u8], threads: usize) -> Result<Vec<u8>, String> {
     team.gather(|| {
         team.run(tasks.len(), &|task, _| {
             let (i, chunk, table, data) = tasks[task];
-            let (t, _, from) = parts[i];
+            let (t, how, from) = parts[i];
             let low = half(from, 4) as i16 as i32;
             let first = chunk * CHUNK;
+            let (codes, which, other) = &codes[table];
             // SAFETY: each chunk has its own places, which are inside the tensor.
             if t.kind == 1 {
                 let to = unsafe { image.part(t.at + first, CHUNK.min(t.size - first)) };
-                decode(data, &codes[table], to.len(), |i, code| to[i] = (code as i32 + low) as u8);
+                let n = to.len();
+                let put = |i: usize, code: u32| to[i] = (code as i32 + low) as u8;
+                if how == 5 {
+                    let other = &other[first..][..n];
+                    decode(data, codes, n, |i| which[other[i] as usize] as usize, put);
+                } else {
+                    decode(data, codes, n, |_| 0, put);
+                }
             } else {
                 let to = unsafe { image.part(t.at + 4 * first, (4 * CHUNK).min(t.size - 4 * first)) };
                 let step = float(from, 0);
-                decode(data, &codes[table], to.len() / 4, |i, code| to[4 * i..][..4].copy_from_slice(&((code as i32 + low) as f32 * step).to_le_bytes()));
+                decode(data, codes, to.len() / 4, |_| 0, |i, code| to[4 * i..][..4].copy_from_slice(&((code as i32 + low) as f32 * step).to_le_bytes()));
             }
         });
         team.run(parts.len(), &|i, _| {

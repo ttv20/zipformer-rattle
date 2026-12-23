@@ -67,16 +67,22 @@ def save(t, path):
     return size
 
 
-def load(path):
-    d, t, at = open(path, 'rb').read(), {}, 8
-    assert d[:4] == b'ZFR2', path
+def table(d):
+    """(name, type, dims, offset) of each tensor, from a file's head."""
+    assert d[:4] == b'ZFR2'
+    at = 8
     for _ in range(struct.unpack_from('<I', d, 4)[0]):
         name = d[at + 1:at + 1 + d[at]].decode()
         at += 1 + d[at]
         kind, dims = d[at], struct.unpack_from(f'<{d[at + 1]}I', d, at + 2)
         at += 2 + 4 * len(dims)
-        start, = struct.unpack_from('<Q', d, at)
+        yield name, kind, dims, struct.unpack_from('<Q', d, at)[0]
         at += 8
+
+
+def load(path):
+    d, t = open(path, 'rb').read(), {}
+    for name, kind, dims, start in table(d):
         if kind == 1:
             k, n = -(-dims[0] // 4), -(-dims[1] // 16)
             w = np.frombuffer(d, 'i1', k * n * 64, start).reshape(n, k, 16, 4).transpose(1, 3, 0, 2)

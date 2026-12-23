@@ -10,7 +10,8 @@ type Job<'a> = &'a (dyn Fn(usize, usize) + Sync);
 pub struct Team {
     pub threads: usize,
     job: UnsafeCell<Option<Job<'static>>>,
-    /// The tasks that nobody took yet, and those that are done.
+    /// How many tasks there are, those that nobody took yet, and those that are done.
+    all: AtomicUsize,
     left: AtomicUsize,
     done: AtomicUsize,
     over: AtomicBool,
@@ -35,6 +36,7 @@ impl Team {
         Team {
             threads: if cfg!(all(target_arch = "wasm32", not(target_feature = "atomics"))) { 1 } else { threads.clamp(1, 8) },
             job: UnsafeCell::new(None),
+            all: AtomicUsize::new(0),
             left: AtomicUsize::new(0),
             done: AtomicUsize::new(0),
             over: AtomicBool::new(false),
@@ -69,6 +71,7 @@ impl Team {
         }
         // SAFETY: no task is left, so nobody reads `job`, and `f` outlives the tasks, which end below.
         unsafe { *self.job.get() = Some(core::mem::transmute::<Job, Job<'static>>(f)) };
+        self.all.store(n, Relaxed);
         self.done.store(0, Relaxed);
         self.left.store(n, Release);
         while self.take(0) {}
@@ -83,7 +86,8 @@ impl Team {
                 Ok(_) => {
                     // SAFETY: `run` waits for this task, so the job stays.
                     if let Some(f) = unsafe { *self.job.get() } {
-                        f(left - 1, me);
+                        // In order, so that the last one, often a smaller one, is what the others wait for.
+                        f(self.all.load(Relaxed) - left, me);
                     }
                     self.done.fetch_add(1, Release);
                     return true;

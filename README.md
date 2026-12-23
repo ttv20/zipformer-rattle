@@ -2,8 +2,8 @@
 
 A small, fast engine that runs [Zipformer2](https://arxiv.org/abs/2310.11230) transducer speech recognition models from [icefall](https://github.com/k2-fsa/icefall): sound in, text out. It needs no ONNX Runtime, no sherpa-onnx and no other library. One source in `src/` compiles for Linux, Windows, Android and browsers.
 
-- **Small:** about 0.5 MB as an Android library and 0.25 MB as WebAssembly.
-- **Fast:** 2.5 to 3 times as fast as sherpa-onnx on one thread in the measurements below, and it loads a model in about 10 ms.
+- **Small:** about 0.55 MB as an Android library and 0.3 MB as WebAssembly.
+- **Fast:** 2.5 to 4 times as fast as sherpa-onnx on one thread in the measurements below, and it loads a model in about 10 ms.
 - **Small models too:** an optional format brings a 66M parameter model from 73 MB of INT8 down to 29 MB, and one file can serve both whole recordings and live streams.
 
 The source is in the dialect of Rust that [Rattle](https://github.com/anthropics/rattle), Anthropic's research language, also accepts. Rattle builds the x86-64 Linux program, and `rustc` builds the same files for everything else. The Rattle build is `--unproved`: the code carries no proofs of correctness.
@@ -35,12 +35,12 @@ INT8 ONNX exports of icefall's Zipformer2 transducers with the "66M" layer sizes
 | Linux, x86-64, also with AVX-VNNI | `./build.sh x86` | `build/zfr-x86`, `build/zfr-x86-vnni`, and the libraries `build/zfr-avx2.so`, `build/zfr-vnni.so` | rustc |
 | Windows, x86-64, the same two | `./build.sh windows`, or `build.ps1` on Windows | `build/zfr-avx2.dll`, `build/zfr-vnni.dll` | rustc |
 | Browsers | `./build.sh wasm` | `build/zfr.wasm`, `build/zfr-relaxed.wasm`, and both with `-threads` | rustc |
-| Android, arm64 with `dotprod` | `./build.sh android` | `build/libzfr.so` | rustc |
-| Linux, arm64 with `dotprod` | `./build.sh arm` | `build/zfr-arm` | rustc |
+| Android, arm64 with `dotprod` and `fp16` | `./build.sh android` | `build/libzfr.so` | rustc |
+| Linux, arm64 with `dotprod` and `fp16` | `./build.sh arm` | `build/zfr-arm` | rustc |
 
 - **rustc:** built with 1.100.1. `std::simd` is unstable, so the script sets `RUSTC_BOOTSTRAP=1`, and other versions may need changes. Add the targets that you want: `rustup target add wasm32-unknown-unknown wasm32-wasip1-threads aarch64-linux-android aarch64-unknown-linux-musl`.
 - **Windows:** the target is `x86_64-pc-windows-gnu`, and MSVC isn't needed. On Windows, `powershell -ExecutionPolicy Bypass -File build.ps1` links with the MinGW that rustup brings. From Linux, `./build.sh windows` needs the `mingw-w64` package. The DLLs need nothing but Windows 10 or later. A `.zfr` file is read into memory there, and not mapped.
-- **Android:** set `ANDROID_NDK` to the NDK's folder (built with 27.1).
+- **Android:** set `ANDROID_NDK` to the NDK's folder (built with 27.1). The library is for processors with both features, which means most phones since 2018. An app can look for `HWCAP_ASIMDDP` and `HWCAP_ASIMDHP`, and have a second build with `+neon` alone for the rest.
 - **Rattle:** put the compiler at `.toolchain/rattle/rattle` and its standard library's sources (`rattle/library` in its repository) at `.toolchain/rattle/lib`. Built with commit `3237c1496`. The script runs it in a sandbox, so it also needs `bwrap`.
 
 ## Using it
@@ -68,7 +68,7 @@ stream.push(samples); console.log(stream.text); stream.finish(); stream.end()
 
 ## Model files
 
-**`.zfr`, to run from.** `tools/convert.py` writes the weights in the order in which the processor reads them, so the engine neither sorts nor copies anything on ARM, AVX-VNNI and relaxed WebAssembly. Elsewhere it swaps pairs in memory. One file fits all of them.
+**`.zfr`, to run from.** `tools/convert.py` writes the weights in the order in which the processor reads them, so the engine neither sorts nor copies anything. Only the Rattle build and plain WebAssembly swap pairs in memory. One file fits all of them.
 
 **Two modes in one file.** An offline and a streaming export of the same model differ only in the output layer: `python tools/convert.py OFFLINE STREAMING both.zfr`, and `--live` chooses. This is only for exports of the same training run.
 
@@ -93,6 +93,15 @@ What that costs, as word error rates of a 66M Hebrew model on 9 hours of speech 
 
 The step for each layer was tuned on that model. On the public English models I only checked that the small files work.
 
+**A second model of the same family.** Two models that were trained from the same weights have the same codes in most places, so that whoever has one of them needs little more for the other. `tools/over.py` makes such a file. The Hebrew dictation model goes from 29.1 MB to 11.4 MB over the general one, without any loss: both files unpack to the same bytes.
+
+```sh
+python tools/over.py base.zfr model.zfp small.zfp                # base.zfr is what the other model's .zfp unpacks to
+build/zfr-x86 --unpack small.zfp model.zfr base.zfp              # or base.zfr
+```
+
+In C that is `zfr_unpack_over`, or `zfr_load_over` from memory, and in the browser the last argument of `Zfr.load`. There it takes twice as long to open, as both files are unpacked.
+
 The formats are described in `tools/zfr.py` and `src/unpack.rs`.
 
 ## Speed
@@ -101,7 +110,7 @@ Milliseconds from sound to text for 17.1 seconds of speech, with a beam of 4, wh
 
 | | Load | 1 thread | 2 | 4 |
 |---|---|---|---|---|
-| **Snapdragon 888** | 11 | 305 / 358 | 244 / 300 | 193 / 229 |
+| **Snapdragon 888** | 11 | 230 / 260 | 176 / 217 | 121 / 185 |
 | sherpa-onnx 2.0.3 | 2001 | 850 / 1088 | 659 / 987 | 606 / 1320 |
 | **Core Ultra 5 325**, rustc with AVX-VNNI | 8 | 160 / 194 | 108 / 136 | 82 / 107 |
 | Rattle | 49 | 259 / 295 | 152 / 183 | 107 / 139 |
@@ -113,7 +122,7 @@ Seconds of speech for each second of work, when several recordings share one mod
 
 | Recordings at once | 1 | 2 | 4 | 8 |
 |---|---|---|---|---|
-| **Snapdragon 888** | 46 / 40 | 71 / 65 | 111 / 106 | 127 / 120 |
+| **Snapdragon 888** | 68 / 57 | 99 / 87 | 135 / 123 | 159 / 140 |
 | sherpa-onnx | 18 / 15 | 29 / 23 | 47 / 36 | 47 / 41 |
 | **Core Ultra 5**, AVX-VNNI | 108 / 87 | 207 / 154 | 280 / 242 | 347 / 332 |
 | sherpa-onnx | 41 / 29 | 74 / 51 | 102 / 82 | 125 / 107 |
@@ -126,9 +135,9 @@ The public English models on the Core Ultra 5, one thread, 16.7 seconds of speec
 | `streaming-zipformer-en-2023-06-26` | 350 | 496 | 1106 |
 
 - Loading is with the file already in the system's cache: a `.zfr` file, but a `.zfp` file for WebAssembly.
-- On the phone, a `.zfp` file opens in about 0.23 seconds on one thread, or unpacks once in 0.12 seconds.
-- The computer was not idle, so its numbers are less steady. With 8 whole recordings the phone's rate moved between 75 and 127.
-- Memory while transcribing on the phone, whole recording / live: 44 / 14 MB, and 70 MB of the model file's pages that the system may drop.
+- On the phone, a `.zfp` file opens in about 0.23 seconds on one thread, or unpacks once in 0.13 to 0.18 seconds, and over another model in 0.26.
+- The computer was not idle, so its numbers are less steady. They are of the version before this one, except for the phone's. Side by side on a busier day, whole recordings with a `.zfp` file's model went from 286 to 217 ms with AVX2 alone, from 174 to 153 with AVX-VNNI and from 284 to 271 with Rattle, on one thread, and from 208 to 129, 127 to 92 and 192 to 166 on four.
+- Memory while transcribing on the phone, whole recording / live: 28 / 15 MB, and 70 MB of the model file's pages that the system may drop.
 - Whole recordings take more memory and time as they get longer, as every frame attends to all others: 2 minutes took 0.3 GB and 1.2 seconds on the computer with 4 threads, 4 minutes 0.5 GB and 7 seconds, and 10 minutes 1 GB and 35 seconds. Cut long ones at silences.
 
 ## Tests
@@ -141,7 +150,9 @@ build/dump model.zfr sound.f32 build/d && python tests/parity.py BUNDLE_FOLDER s
 
 `tests/wer.py` compares word error rates with sherpa-onnx, `tests/abi.c` tests the C interface with two threads, `python tests/detail.py model.zfr sound.f32` compares `zfr_paths` and `zfr_score`, with `zfr_distinct` and without, with a plain search in Python over the parts, and `tools/bench.py` measures speed. `node --no-enable-avx-vnni --no-enable-avx-vnni-int8 tools/wasm.mjs --threads 4 model.zfr sound.f32` runs as a browser does on a processor without AVX-VNNI.
 
-The output is not bit for bit that of sherpa-onnx. Dynamic quantization turns any difference in rounding into a change of 2 to 4% in the encoder's output, and ONNX Runtime changes as much by itself when its input gets noise of 10⁻⁵. The converter also rounds the large convolutions at the input to INT8. The Rattle, AVX2, AVX-VNNI and ARM builds give the same text. WebAssembly adds in a different order, so that a word may rarely differ.
+The output is not bit for bit that of sherpa-onnx. Dynamic quantization turns any difference in rounding into a change of 2 to 4% in the encoder's output, and ONNX Runtime changes as much by itself when its input gets noise of 10⁻⁵. The converter also rounds the large convolutions at the input to INT8. The Rattle, AVX2 and AVX-VNNI builds give the same text. WebAssembly adds in a different order, so that a word may rarely differ.
+
+The ARM build computes in floats of 16 bits between the INT8 layers, which takes about a fifth off its time on one thread and a third off its memory. That changes some texts and not how good they are: 13,781 errors became 13,776 in four runs over the 792 Hebrew test recordings of FLEURS (13,549 words), with two models, whole and live. Without `+fp16` it computes in 32 bits like the others.
 
 ## Credits
 

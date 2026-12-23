@@ -17,7 +17,7 @@ the file.
 """
 import os
 os.environ['OPENBLAS_NUM_THREADS'] = '1'  # the layers run in parallel instead
-import argparse, re, struct, subprocess, tempfile
+import argparse, re, struct, subprocess, tempfile, zlib
 from multiprocessing import Pool
 from pathlib import Path
 import numpy as np, scipy.linalg as sl
@@ -81,21 +81,34 @@ def shrink(job):
 LANES, CHUNK = 8, 1 << 16
 
 
-def encode(codes, step):
-    """A tensor's codes as src/unpack.rs reads them. All chunks go through the coder side by side."""
+def shares(count):
+    """How often each code comes in 4096: at least once for each that comes at all, and never always."""
+    often = np.where(count > 0, np.maximum(count * 4096 // count.sum(), 1), 0)
+    if (count > 0).sum() == 1:
+        often[count.argmax()], often[count.argmin()] = 4095, 1
+    while (rest := 4096 - often.sum()) != 0:
+        often[often.argmax()] += max(rest, -1)
+    return often
+
+
+def encode(codes, step, base=None):
+    """A tensor's codes as src/unpack.rs reads them, by themselves or over those of `base`. All chunks go through the
+    coder side by side."""
     codes = codes.ravel().astype('i4')
     low, n = int(codes.min()), len(codes)
     codes -= low
-    count = np.bincount(codes, minlength=2)
-    # Shares of 4096: at least 1 for each code that comes, and never all of them.
-    often = np.where(count > 0, np.maximum(count * 4096 // n, 1), 0)
-    if count[1:].sum() == 0:
-        often[:] = 4095, 1
-    while (rest := 4096 - often.sum()) != 0:
-        often[often.argmax()] += max(rest, -1)
-    start = np.cumsum(often) - often
+    other = np.zeros(n, 'i4') if base is None else base.ravel().astype('u1').astype('i4')
+    kinds = np.argsort(-np.bincount(other), kind='stable')[:len(np.unique(other))]  # the most common first
+    tables = [shares(np.bincount(codes[other == kind], minlength=2)) for kind in kinds]
+    often = np.zeros((len(kinds), max(map(len, tables))), 'i8')
+    for row, table in zip(often, tables):
+        row[:len(table)] = table
+    start = (np.cumsum(often, 1) - often).ravel()
+    # A code's place in all of the tables.
+    codes += np.argsort(kinds)[np.searchsorted(np.sort(kinds), other)] * often.shape[1]
+    often = often.ravel()
     chunks = -(-n // CHUNK)
-    codes = np.pad(codes, (0, chunks * CHUNK - n), constant_values=int(count.argmax())).reshape(chunks, -1, LANES)
+    codes = np.pad(codes, (0, chunks * CHUNK - n), constant_values=int(tables[0].argmax())).reshape(chunks, -1, LANES)
     steps = codes.shape[1]
     x = np.full((chunks, LANES), 1 << 16, 'u8')
     words, used = np.zeros((chunks, steps, LANES), 'u2'), np.zeros((chunks, steps, LANES), bool)
@@ -108,7 +121,15 @@ def encode(codes, step):
         y = np.where(full, y >> np.uint64(16), y)
         x[:rows] = (y // f << np.uint64(12)) + y % f + c
     data = [x[i].astype('u4').tobytes() + words[i][used[i]].tobytes() for i in range(chunks)]
-    return struct.pack(f'<fhH{len(often)}H{chunks}I', step, low, len(often), *often, *map(len, data)) + b''.join(data)
+    row = lambda table: struct.pack(f'<{len(table)}H', *table)
+    if base is None:
+        head = struct.pack('<fhH', step, low, len(tables[0])) + row(tables[0])
+    else:
+        head = struct.pack('<IhB', zlib.adler32(base.sum((1, 3), dtype='i4').tobytes()), low, len(kinds) - 1)
+        for kind, table in zip(kinds, tables):
+            first = table.nonzero()[0][0]
+            head += struct.pack('BBB', kind, first, len(table) - first) + row(table[first:])
+    return head + struct.pack(f'<{chunks}I', *map(len, data)) + b''.join(data)
 
 
 def keep(job):

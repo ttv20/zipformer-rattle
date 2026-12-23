@@ -30,7 +30,7 @@ fn main() {
     let x = floats(&a[2]);
     let e = encoder::Encoder::new(&model::File::new(model::Bytes::open(&a[1]).unwrap(), 1).unwrap());
     let mut features = Vec::new();
-    fbank::Fbank::new().run(&x, 0, 0, fbank::Fbank::count(x.len(), true), &mut features);
+    fbank::Fbank::new().run(&x, 0, 0, fbank::Fbank::count(x.len(), true), &mut features, &team::Team::new(1));
     if let Some(path) = a.get(4) {
         features = floats(path);
     }

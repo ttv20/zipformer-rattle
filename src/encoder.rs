@@ -5,7 +5,7 @@
 
 use crate::linear::{self, Linear};
 use crate::fbank::BANDS;
-use crate::kern::{self, F, Fuse, NR, W, gemm, pack_rows, room};
+use crate::kern::{self, F, Fuse, Lanes, NARROW, NR, Number, Real, V, W, gemm, pack_rows, room};
 use crate::model::File;
 use crate::team::{Shared, Team};
 use std::sync::Arc;
@@ -15,18 +15,19 @@ const POS: usize = 4; // of a position's query, for each head
 const VALUE: usize = 12; // of a value, for each head
 const PE: usize = 48; // of a position's encoding
 const FRAMES: usize = 48; // in a block of the feed forward modules
+const STRIP: usize = 48 / size_of::<Real>(); // frames whose attention weights are made at once
 const TABLE: usize = 1 << 24; // numbers of attention weights to keep, those of some 40 seconds
 
 /// The buffers that every layer uses again.
 #[derive(Default)]
 struct Work {
     q: Vec<linear::Q>,
-    a: Vec<f32>,
-    b: Vec<f32>,
-    c: Vec<f32>,
-    pack: Vec<f32>,
+    a: Vec<Real>,
+    b: Vec<Real>,
+    c: Vec<Real>,
+    pack: Vec<Real>,
     attention: Attention,
-    start: Vec<f32>,
+    start: Vec<Real>,
     team: Arc<Team>,
     desks: Vec<Desk>,
 }
@@ -35,30 +36,30 @@ struct Work {
 #[derive(Default)]
 struct Desk {
     q: Vec<linear::Q>,
-    a: Vec<f32>,
-    b: Vec<f32>,
+    a: Vec<Real>,
+    b: Vec<Real>,
 }
 
 /// How much each frame takes of each source, in each head.
 #[derive(Default)]
 struct Attention {
     sources: usize,
-    /// Whether `table` has the weights. Those of a long recording, which grow with the square of its length,
-    /// are made again wherever they are used.
-    kept: bool,
+    /// How many heads have their weights in `table`. Those of a long recording grow with the square of its length,
+    /// so that they are made again wherever they are used.
+    kept: usize,
     /// [frames, heads * (2 * KEY + POS)]: each frame's queries, keys and queries of positions.
-    asked: Vec<f32>,
+    asked: Vec<Real>,
     /// For each head, the keys of all sources, in columns for `gemm`.
-    keys: Vec<f32>,
+    keys: Vec<Real>,
     /// [heads, frames, sources]
-    table: Vec<f32>,
+    table: Vec<Real>,
 }
 
 impl Attention {
     /// The weights of `n` frames from frame `from` in head `h`: out of the table of `t` frames, or made in `room`.
-    fn rows<'a>(&'a self, layer: &Layer, near: &[f32], h: usize, from: usize, n: usize, t: usize, to: &'a mut Vec<f32>) -> &'a [f32] {
+    fn rows<'a>(&'a self, layer: &Layer, near: &[Real], h: usize, from: usize, n: usize, t: usize, to: &'a mut Vec<Real>) -> &'a [Real] {
         let s = self.sources;
-        if self.kept {
+        if h < self.kept {
             return &self.table[(h * t + from) * s..][..n * s];
         }
         let to = room(to, n * s);
@@ -67,29 +68,33 @@ impl Attention {
     }
 
     /// Makes the weights of the frames from frame `from` in head `h`.
-    fn make(&self, layer: &Layer, near: &[f32], h: usize, from: usize, out: &mut [f32]) {
+    fn make(&self, layer: &Layer, near: &[Real], h: usize, from: usize, out: &mut [Real]) {
         let (s, all, distances) = (self.sources, layer.attend.n, near.len() / (layer.heads * POS));
         let size = s.next_multiple_of(NR) * KEY;
-        let asked = &self.asked[from * all..];
-        // SAFETY: `asked` has a row for each of `out`, and `keys` the head's sources.
-        unsafe { gemm(&asked[h * KEY..], all, out.len() / s, &self.keys[h * size..][..size], KEY, s, out.as_mut_ptr(), s) };
         let line = &near[h * POS * distances..][..POS * distances];
-        for (i, row) in out.chunks_exact_mut(s).enumerate() {
-            let query = &asked[i * all + 2 * layer.heads * KEY + h * POS..][..POS];
-            // The newest source is as far from the end as this frame is from the start.
-            nearness(row, query, line, distances, distances - from - i - s);
-            kern::softmax(row);
+        // Strips of rows that stay in the cache until they are done.
+        for (strip, out) in out.chunks_mut(STRIP * s).enumerate() {
+            let from = from + STRIP * strip;
+            let asked = &self.asked[from * all..];
+            // SAFETY: `asked` has a row for each of `out`, and `keys` the head's sources.
+            unsafe { gemm::<NR>(&asked[h * KEY..], all, out.len() / s, &self.keys[h * size..][..size], KEY, s, out.as_mut_ptr(), s) };
+            for (i, row) in out.chunks_exact_mut(s).enumerate() {
+                let query = &asked[i * all + 2 * layer.heads * KEY + h * POS..][..POS];
+                // The newest source is as far from the end as this frame is from the start.
+                nearness(row, query, line, distances, distances - from - i - s);
+                kern::softmax(row);
+            }
         }
     }
 }
 
 /// The last rows of a sequence, for the next chunk.
 #[derive(Default, Clone)]
-struct Past(Vec<f32>);
+struct Past(Vec<Real>);
 
 impl Past {
     /// Appends the new rows, gives all of them to `f`, and keeps the last `keep`.
-    fn with<T>(&mut self, new: &[f32], dim: usize, keep: usize, f: impl FnOnce(&[f32]) -> T) -> T {
+    fn with<T>(&mut self, new: &[Real], dim: usize, keep: usize, f: impl FnOnce(&[Real]) -> T) -> T {
         if keep == 0 {
             return f(new);
         }
@@ -109,7 +114,7 @@ struct LayerPast {
     /// Starts as zeros, half a kernel of them.
     convs: [Past; 2],
     /// For each head and number of a position's query, those of every distance, and how many distances.
-    near: Vec<f32>,
+    near: Vec<Real>,
     distances: usize,
 }
 
@@ -123,15 +128,15 @@ struct Conv {
     down: Linear,
     kernel: usize,
     /// [kernel, channels]: the causal one is as long as the other, with zeros after its middle.
-    causal: Vec<f32>,
-    chunk: Vec<f32>,
-    both: Vec<f32>,
-    bias_causal: Vec<f32>,
-    bias_chunk: Vec<f32>,
-    bias_both: Vec<f32>,
+    causal: Vec<Real>,
+    chunk: Vec<Real>,
+    both: Vec<Real>,
+    bias_causal: Vec<Real>,
+    bias_chunk: Vec<Real>,
+    bias_both: Vec<Real>,
     /// What is added to the chunk's convolution's scale, 1, near either edge of a chunk.
-    left: Vec<f32>,
-    right: Vec<f32>,
+    left: Vec<Real>,
+    right: Vec<Real>,
 }
 
 struct Layer {
@@ -144,9 +149,9 @@ struct Layer {
     mix_down: Linear,
     values: [Feed; 2],
     convs: [Conv; 2],
-    middle: Vec<f32>,
-    bypass: Vec<f32>,
-    norm: Vec<f32>,
+    middle: Vec<Real>,
+    bypass: Vec<Real>,
+    norm: Vec<Real>,
     gain: f32,
 }
 
@@ -158,12 +163,12 @@ impl Conv {
     fn new(f: &File, name: &str) -> Conv {
         let Feed { up, down } = feed(f, name);
         let dim = down.k;
-        let part = |p: &str| f.floats(&format!("{}.{}", name, p));
+        let part = |p: &str| f.reals(&format!("{}.{}", name, p));
         let chunk = part("depthwise_conv.chunkwise_conv.weight");
         let mut causal = part("depthwise_conv.causal_conv.weight");
         causal.resize(chunk.len(), 0.0);
         let (bias_causal, bias_chunk) = (part("depthwise_conv.causal_conv.bias"), part("depthwise_conv.chunkwise_conv.bias"));
-        let add = |a: &[f32], b: &[f32]| -> Vec<f32> { a.iter().zip(b).map(|(x, y)| x + y).collect() };
+        let add = |a: &[Real], b: &[Real]| -> Vec<Real> { a.iter().zip(b).map(|(x, y)| x + y).collect() };
         Conv {
             up,
             down,
@@ -180,7 +185,7 @@ impl Conv {
     }
 
     /// Adds the module's output to `x`.
-    fn run(&self, x: &mut [f32], t: usize, past: &mut Past, streams: bool, w: &mut Work) {
+    fn run(&self, x: &mut [Real], t: usize, past: &mut Past, streams: bool, w: &mut Work) {
         let (dim, half) = (self.down.k, self.kernel / 2);
         let team = &*w.team;
         self.up.run(x, t, room(&mut w.a, t * 2 * dim), &mut w.q, team);
@@ -214,16 +219,14 @@ impl Conv {
             self.filters(rows, from, t, out);
             kern::swoosh_r(out);
         });
-        let made = room(&mut w.a, t * dim);
-        self.down.run(out, t, made, &mut w.q, team);
-        kern::zip(&mut x[..t * dim], made, |a, b| a + b);
+        self.down.add(out, t, x, &mut w.q, team);
     }
 
     /// The convolution's rows of a chunk of `t` from row `from`.
-    fn filters(&self, rows: &[f32], from: usize, t: usize, out: &mut [f32]) {
+    fn filters(&self, rows: &[Real], from: usize, t: usize, out: &mut [Real]) {
         let (dim, half) = (self.down.k, self.kernel / 2);
-        let mut scale = vec![0f32; dim];
-        let mut row = vec![0f32; dim];
+        let mut scale = vec![Real::default(); dim];
+        let mut row = vec![Real::default(); dim];
         for (i, o) in out.chunks_exact_mut(dim).enumerate() {
             let i = from + i;
             let near = &rows[i * dim..];
@@ -231,10 +234,10 @@ impl Conv {
                 filter(near, &self.both, &self.bias_both, self.kernel, o);
                 continue;
             }
-            // The causal kernel sees the past, but the chunk's sees zeros there.
+            // The causal kernel sees the past, but the chunk's sees zeros there, and past the end.
             filter(near, &self.causal, &self.bias_causal, half + 1, o);
-            let hidden = half.saturating_sub(i);
-            filter(&near[hidden * dim..], &self.chunk[hidden * dim..], &self.bias_chunk, self.kernel - hidden, &mut row);
+            let (hidden, last) = (half.saturating_sub(i), self.kernel.min(t + half - i));
+            filter(&near[hidden * dim..], &self.chunk[hidden * dim..], &self.bias_chunk, last - hidden, &mut row);
             scale.fill(1.0);
             if i < self.kernel {
                 kern::zip(&mut scale, &self.left[i * dim..][..dim], |a, b| a + b);
@@ -250,19 +253,19 @@ impl Conv {
 }
 
 /// One frame of a depthwise convolution: the sum over `n` rows of `x` times rows of `w`.
-fn filter(x: &[f32], w: &[f32], bias: &[f32], n: usize, out: &mut [f32]) {
+fn filter(x: &[Real], w: &[Real], bias: &[Real], n: usize, out: &mut [Real]) {
     let dim = out.len();
     assert!(dim % (8 * W) == 0 && x.len() >= n * dim && w.len() >= n * dim && bias.len() >= dim);
     for c in (0..dim).step_by(8 * W) {
         // SAFETY: the assertion covers `n` rows of `dim` numbers, and c + 8 W <= dim.
-        unsafe { kern::taps(bias.as_ptr().add(c), x.as_ptr().add(c), 0, 1, n, w.as_ptr().add(c), dim, out.as_mut_ptr().add(c)) }
+        unsafe { kern::taps(bias.as_ptr().add(c), x.as_ptr().add(c), 0, 1, n, w.as_ptr().add(c), dim, 0, out.as_mut_ptr().add(c)) }
     }
 }
 
 impl Layer {
     fn new(f: &File, name: &str, heads: usize) -> Layer {
         let part = |p: &str| format!("{}.{}", name, p);
-        let norm = f.floats(&part("norm.bias"));
+        let norm = f.reals(&part("norm.bias"));
         Layer {
             dim: norm.len(),
             heads,
@@ -273,16 +276,16 @@ impl Layer {
             mix_down: f.linear(&part("nonlin_attention.out_proj")),
             values: [feed(f, &part("self_attn1")), feed(f, &part("self_attn2"))],
             convs: [Conv::new(f, &part("conv_module1")), Conv::new(f, &part("conv_module2"))],
-            middle: f.floats(&part("bypass_mid.bypass_scale")),
-            bypass: f.floats(&part("bypass.bypass_scale")),
-            gain: (f.floats(&part("norm.log_scale"))[0] as f64).exp() as f32,
+            middle: f.reals(&part("bypass_mid.bypass_scale")),
+            bypass: f.reals(&part("bypass.bypass_scale")),
+            gain: (f.reals(&part("norm.log_scale"))[0].wide() as f64).exp() as f32,
             norm,
         }
     }
 
     /// Runs `t` frames through the layer, where `left` frames of the past may attend. `positions` is
     /// empty if the last chunk had as many.
-    fn run(&self, x: &mut [f32], t: usize, positions: &[f32], left: usize, past: &mut LayerPast, w: &mut Work) {
+    fn run(&self, x: &mut [Real], t: usize, positions: &[Real], left: usize, past: &mut LayerPast, w: &mut Work) {
         let dim = self.dim;
         room(&mut w.start, t * dim).copy_from_slice(x);
         self.weights(x, t, positions, left, past, w);
@@ -291,17 +294,26 @@ impl Layer {
         self.attend(0, x, t, left, past, w);
         self.convs[0].run(x, t, &mut past.convs[0], left > 0, w);
         self.feed(1, x, t, w);
-        skip(x, &w.start, &self.middle);
+        {
+            let (x, start) = (Shared::new(&mut *x), &w.start);
+            // SAFETY: each row has one task.
+            each_row(&w.team, t, |i| {
+                skip(unsafe { x.part(i * dim, dim) }, &start[i * dim..], &self.middle);
+            });
+        }
         self.attend(1, x, t, left, past, w);
         self.convs[1].run(x, t, &mut past.convs[1], left > 0, w);
         self.feed(2, x, t, w);
-        for row in x.chunks_exact_mut(dim) {
+        let (x, start) = (Shared::new(x), &w.start);
+        // SAFETY: each row has one task.
+        each_row(&w.team, t, |i| {
+            let row = unsafe { x.part(i * dim, dim) };
             normalize(row, &self.norm, self.gain);
-        }
-        skip(x, &w.start, &self.bypass);
+            skip(row, &start[i * dim..], &self.bypass);
+        });
     }
 
-    fn feed(&self, which: usize, x: &mut [f32], t: usize, w: &mut Work) {
+    fn feed(&self, which: usize, x: &mut [Real], t: usize, w: &mut Work) {
         let Feed { up, down } = &self.feeds[which];
         // A block of frames at a time, so that the wide layer's output stays in the cache.
         let (dim, blocks) = (self.dim, t.div_ceil(FRAMES));
@@ -313,9 +325,7 @@ impl Layer {
             let wide = room(&mut desk.a, t * up.n);
             up.run(x, t, wide, &mut desk.q, team);
             kern::share(wide, team, kern::swoosh_l);
-            let made = room(&mut desk.b, t * dim);
-            down.run(wide, t, made, &mut desk.q, team);
-            kern::zip(x, made, |a, b| a + b);
+            down.add(wide, t, x, &mut desk.q, team);
         };
         // Each thread takes whole blocks, or a part of each block if they are few.
         if blocks < 4 {
@@ -326,7 +336,7 @@ impl Layer {
     }
 
     /// Prepares the attention's weights.
-    fn weights(&self, x: &[f32], t: usize, positions: &[f32], left: usize, past: &mut LayerPast, w: &mut Work) {
+    fn weights(&self, x: &[Real], t: usize, positions: &[Real], left: usize, past: &mut LayerPast, w: &mut Work) {
         let (heads, all) = (self.heads, self.attend.n);
         let keys = heads * KEY;
         let Work { q, b, c, attention, team, .. } = w;
@@ -355,29 +365,34 @@ impl Layer {
             // SAFETY: each head has one task, here and below.
             team.run(heads, &|h, _| kern::pack_columns(&key[h * KEY..], keys, KEY, s, unsafe { packed.part(h * size, size) }));
             attention.sources = s;
-            attention.kept = heads * t * s <= TABLE;
+            attention.kept = heads.min(TABLE / (t * s));
         });
-        if attention.kept {
-            let size = t * attention.sources;
-            let mut table = std::mem::take(&mut attention.table);
-            let all = Shared::new(room(&mut table, heads * size));
-            team.run(heads, &|h, _| attention.make(self, near, h, 0, unsafe { all.part(h * size, size) }));
-            attention.table = table;
-        }
+        let (s, kept) = (attention.sources, attention.kept);
+        let mut table = std::mem::take(&mut attention.table);
+        let all = Shared::new(room(&mut table, kept * t * s));
+        let blocks = t.div_ceil(FRAMES);
+        team.run(kept * blocks, &|i, _| {
+            let (h, from) = (i / blocks, i % blocks * FRAMES);
+            attention.make(self, near, h, from, unsafe { all.part((h * t + from) * s, FRAMES.min(t - from) * s) });
+        });
+        attention.table = table;
     }
 
     /// The gated module that shares the first head's weights.
-    fn mix(&self, x: &mut [f32], t: usize, left: usize, past: &mut LayerPast, w: &mut Work) {
+    fn mix(&self, x: &mut [Real], t: usize, left: usize, past: &mut LayerPast, w: &mut Work) {
         let dim = self.mix_down.k;
         let Work { q, a, b, c, pack: packed, attention, team, desks, .. } = w;
         let s = attention.sources;
         self.mix_up.run(x, t, room(a, t * 3 * dim), q, team);
         let new = room(b, t * dim);
-        for (to, from) in new.chunks_exact_mut(dim).zip(a.chunks_exact(3 * dim)) {
-            to.copy_from_slice(&from[dim..2 * dim]);
+        let (all, from) = (Shared::new(new), &*a);
+        // SAFETY: each row has one task.
+        each_row(team, t, |i| {
+            let (to, from) = (unsafe { all.part(i * dim, dim) }, &from[i * 3 * dim..][..2 * dim]);
+            to.copy_from_slice(&from[dim..]);
             kern::zip(to, &from[..dim], |v, gate| v * kern::tanh(gate));
-        }
-        past.mixed.with(new, dim, left, |v| kern::pack_rows(v, dim, s, dim, packed));
+        });
+        past.mixed.with(new, dim, left, |v| kern::pack_rows::<NR>(v, dim, s, dim, room(packed, s * dim.next_multiple_of(NR))));
         let mixed = room(c, t * dim);
         let (all, a, packed, attention, near) = (Shared::new(mixed), &*a, &*packed, &*attention, &past.near);
         let desks = Shared::new(desks);
@@ -386,52 +401,47 @@ impl Layer {
             // SAFETY: each row has one task, and each thread its desk.
             let (mixed, desk) = unsafe { (all.part(from * dim, n * dim), &mut desks.part(me, 1)[0]) };
             let rows = attention.rows(self, near, 0, from, n, t, &mut desk.a);
-            unsafe { gemm(rows, s, n, packed, s, dim, mixed.as_mut_ptr(), dim) };
+            unsafe { gemm::<NR>(rows, s, n, packed, s, dim, mixed.as_mut_ptr(), dim) };
             for (to, from) in mixed.chunks_exact_mut(dim).zip(a[from * 3 * dim..].chunks_exact(3 * dim)) {
                 kern::zip(to, &from[2 * dim..], |v, gate| v * gate);
             }
         });
-        let made = room(b, t * self.dim);
-        self.mix_down.run(mixed, t, made, q, team);
-        kern::zip(x, made, |a, b| a + b);
+        self.mix_down.add(mixed, t, x, q, team);
     }
 
-    fn attend(&self, which: usize, x: &mut [f32], t: usize, left: usize, past: &mut LayerPast, w: &mut Work) {
+    fn attend(&self, which: usize, x: &mut [Real], t: usize, left: usize, past: &mut LayerPast, w: &mut Work) {
         let Feed { up, down } = &self.values[which];
         let dim = up.n;
-        let Work { q, a, b, attention, team, desks, .. } = w;
+        let Work { q, a, b, pack: packed, attention, team, desks, .. } = w;
         let (s, near) = (attention.sources, &past.near);
-        // A long recording's weights are made for a block of frames at a time.
-        let block = if attention.kept { t } else { FRAMES };
         let new = room(a, t * dim);
         up.run(x, t, new, q, team);
         let mixed = room(b, t * dim);
         past.values[which].with(new, dim, left, |v| {
+            let size = s * NARROW;
+            let packed = Shared::new(room(packed, self.heads * size));
+            // SAFETY: each head has one task here. Below, each thread has its desk, and each task its part of `mixed`.
+            team.run(self.heads, &|h, _| kern::pack_rows::<NARROW>(&v[h * VALUE..], dim, s, VALUE, unsafe { packed.part(h * size, size) }));
             let (mixed, desks, attention) = (Shared::new(mixed), Shared::new(desks), &*attention);
-            team.run(self.heads, &|h, me| {
-                // SAFETY: each thread has its desk, and each head its columns of `mixed`.
-                let desk = unsafe { &mut desks.part(me, 1)[0] };
-                kern::pack_rows(&v[h * VALUE..], dim, s, VALUE, &mut desk.a);
-                for from in (0..t).step_by(block) {
-                    let n = block.min(t - from);
-                    let rows = attention.rows(self, near, h, from, n, t, &mut desk.b);
-                    unsafe { gemm(rows, s, n, &desk.a, s, VALUE, mixed.at(from * dim + h * VALUE), dim) };
-                }
+            let blocks = t.div_ceil(FRAMES);
+            team.run(self.heads * blocks, &|i, me| {
+                let (h, from) = (i / blocks, i % blocks * FRAMES);
+                let n = FRAMES.min(t - from);
+                let rows = attention.rows(self, near, h, from, n, t, unsafe { &mut desks.part(me, 1)[0].b });
+                unsafe { gemm::<NARROW>(rows, s, n, packed.part(h * size, size), s, VALUE, mixed.at(from * dim + h * VALUE), dim) };
             });
         });
-        let made = room(a, t * self.dim);
-        down.run(mixed, t, made, q, team);
-        kern::zip(x, made, |a, b| a + b);
+        down.add(mixed, t, x, q, team);
     }
 }
 
 /// Adds a frame's scores of the sources by their distance: a query times each distance's encoding.
 #[inline(never)]
-fn nearness(row: &mut [f32], query: &[f32], line: &[f32], distances: usize, from: usize) {
+fn nearness(row: &mut [Real], query: &[Real], line: &[Real], distances: usize, from: usize) {
     let s = row.len();
     let of = |d: usize| &line[d * distances + from..][..s];
     let (l0, l1, l2, l3) = (of(0), of(1), of(2), of(3));
-    let v = |d: usize| F::splat(query[d]);
+    let v = |d: usize| V::splat(query[d]);
     let (q0, q1, q2, q3) = (v(0), v(1), v(2), v(3));
     let mut i = 0;
     while i + W <= s {
@@ -451,8 +461,13 @@ fn nearness(row: &mut [f32], query: &[f32], line: &[f32], distances: usize, from
     }
 }
 
+/// Runs `f`, which is quick, for each of `t` rows.
+fn each_row(team: &Team, t: usize, f: impl Fn(usize) + Sync) {
+    team.run(t.div_ceil(FRAMES), &|i, _| (i * FRAMES..t.min((i + 1) * FRAMES)).for_each(&f));
+}
+
 /// x = start + (x - start) * scale
-fn skip(x: &mut [f32], start: &[f32], scale: &[f32]) {
+fn skip(x: &mut [Real], start: &[Real], scale: &[Real]) {
     let dim = scale.len();
     for (x, start) in x.chunks_exact_mut(dim).zip(start.chunks_exact(dim)) {
         for i in 0..dim {
@@ -462,52 +477,56 @@ fn skip(x: &mut [f32], start: &[f32], scale: &[f32]) {
 }
 
 /// BiasNorm: divides by the root mean square of x - bias.
-fn normalize(x: &mut [f32], bias: &[f32], gain: f32) {
+fn normalize(x: &mut [Real], bias: &[Real], gain: f32) {
     let mut all = F::splat(0.0);
     for (x, b) in x.chunks_exact(W).zip(bias.chunks_exact(W)) {
-        let d = F::from_slice(x) - F::from_slice(b);
+        // SAFETY: both are vectors.
+        let d = unsafe { kern::ld(x.as_ptr()) - kern::ld(b.as_ptr()) }.wide();
         all = d.fuse(d, all);
     }
     let mean = kern::sum(&all.to_array()) / x.len() as f32;
-    let scale = F::splat(gain / mean.sqrt());
+    let scale = V::all(gain / mean.sqrt());
     kern::each(x, |v| v * scale);
 }
 
 /// The encodings of the distances from -(s - 1) to t - 1.
-fn positions(s: usize, t: usize) -> Vec<f32> {
-    let root = (PE as f64).sqrt();
-    let mut out = Vec::with_capacity((s + t - 1) * PE);
-    for i in 0..s + t - 1 {
-        let x = i as f64 - (s as f64 - 1.0);
-        let near = root * ((x.abs() + root).ln() - root.ln());
-        let near = if x < 0.0 { -near } else { near };
-        let angle = (near / (PE as f64 / (2.0 * std::f64::consts::PI))).atan();
-        for j in 0..PE / 2 {
-            let a = angle * (j + 1) as f64;
-            out.push(a.cos() as f32);
-            out.push(a.sin() as f32);
-        }
-        let last = out.len() - 1;
-        out[last] = 1.0; // for bias
-    }
+fn positions(s: usize, t: usize, team: &Team) -> Vec<Real> {
+    let mut out = vec![Real::default(); (s + t - 1) * PE];
+    let all = Shared::new(&mut out);
+    // SAFETY: each row has one task.
+    each_row(team, s + t - 1, |i| {
+        position(i as f64 - (s as f64 - 1.0), unsafe { all.part(i * PE, PE) });
+    });
     out
+}
+
+fn position(x: f64, out: &mut [Real]) {
+    let root = (PE as f64).sqrt();
+    let near = root * ((x.abs() + root).ln() - root.ln());
+    let near = if x < 0.0 { -near } else { near };
+    let angle = (near / (PE as f64 / (2.0 * std::f64::consts::PI))).atan();
+    for j in 0..PE / 2 {
+        let a = angle * (j + 1) as f64;
+        (out[2 * j], out[2 * j + 1]) = (Real::of(a.cos() as f32), Real::of(a.sin() as f32));
+    }
+    out[PE - 1] = 1.0; // for bias
 }
 
 /// The convolutions that halve the frame rate, on [frames, frequencies, channels].
 struct Embed {
     convs: [Patch; 3],
-    depth: Vec<f32>,
-    depth_bias: Vec<f32>,
+    depth: Vec<Real>,
+    depth_bias: Vec<Real>,
     wide: Patch,
     narrow: Patch,
     out: Linear,
-    norm: Vec<f32>,
+    norm: Vec<Real>,
     gain: f32,
 }
 
 const CHANNELS: usize = 128;
 const PLACES: usize = 19; // that the convolutions leave of a frame's bands
-const PART: usize = 16; // frames of the image at a time
+const PART: usize = 16; // frames of the image between the threads' meetings
 
 /// A convolution as a matrix product, by what a patch holds.
 struct Patch {
@@ -519,7 +538,7 @@ struct Patch {
 
 /// The file has the small convolutions in floats.
 enum Kernel {
-    Float(Vec<f32>, Vec<f32>),
+    Float(Vec<Real>, Vec<Real>),
     Small(Linear),
 }
 
@@ -531,19 +550,19 @@ impl Patch {
             return Patch { size, k: linear.k, n: linear.n, weights: Kernel::Small(linear) };
         }
         let (k, n) = (f.dims(&key)[0], f.dims(&key)[1]);
-        let mut packed = Vec::new();
-        pack_rows(&f.floats(&key), n, k, n, &mut packed);
-        Patch { size, k, n, weights: Kernel::Float(packed, f.floats(&format!("{}.bias", name))) }
+        let mut packed = vec![Real::default(); k * n.next_multiple_of(NR)];
+        pack_rows::<NR>(&f.reals(&key), n, k, n, &mut packed);
+        Patch { size, k, n, weights: Kernel::Float(packed, f.reals(&format!("{}.bias", name))) }
     }
 
     /// Maps `rows` patches to `n` numbers each.
-    fn apply(&self, patches: &[f32], rows: usize, out: &mut [f32], q: &mut Vec<linear::Q>, team: &Team) {
+    fn apply(&self, patches: &[Real], rows: usize, out: &mut [Real], q: &mut Vec<linear::Q>, team: &Team) {
         assert!(out.len() >= rows * self.n);
         match &self.weights {
             Kernel::Small(linear) => linear.run(patches, rows, out, q, team),
             Kernel::Float(w, bias) => {
                 // SAFETY: the assertion above.
-                unsafe { gemm(patches, self.k, rows, w, self.k, self.n, out.as_mut_ptr(), self.n) };
+                unsafe { gemm::<NR>(patches, self.k, rows, w, self.k, self.n, out.as_mut_ptr(), self.n) };
                 for row in out[..rows * self.n].chunks_exact_mut(self.n) {
                     kern::zip(row, bias, |a, b| a + b);
                 }
@@ -551,42 +570,43 @@ impl Patch {
         }
     }
 
-    /// Runs over [t, f, channels] with these strides and `pad` zero frequencies on either side.
-    fn run(&self, x: &[f32], t: usize, f: usize, stride: (usize, usize), pad: usize, team: &Team, desks: &mut [Desk], out: &mut Vec<f32>) -> (usize, usize) {
+    /// Runs over [t, f, channels] with these strides and `pad` zero frequencies on either side. Leaves the first
+    /// `skip` numbers of `out` to the caller.
+    #[allow(clippy::too_many_arguments)]
+    fn run(&self, x: &[Real], t: usize, f: usize, stride: (usize, usize), pad: usize, team: &Team, desks: &mut [Desk], out: &mut Vec<Real>, skip: usize) -> (usize, usize) {
         let from = self.k / self.size / self.size;
         let (rows, cols) = ((t - self.size) / stride.0 + 1, (f + 2 * pad - self.size) / stride.1 + 1);
-        let out = room(out, rows * cols * self.n);
-        let line = self.size * from;
-        let wide = (f + 2 * pad) * from;
-        let padded = |r: usize| {
-            let mut lines = vec![0f32; wide * self.size];
-            for (i, to) in lines.chunks_exact_mut(wide).enumerate() {
-                to[pad * from..][..f * from].copy_from_slice(&x[(r * stride.0 + i) * f * from..][..f * from]);
-            }
-            lines
-        };
-        if let (Kernel::Float(w, bias), 1, 3, 8) = (&self.weights, from, self.size, self.n) {
-            for (r, out) in out.chunks_exact_mut(cols * 8).enumerate() {
-                kern::first(&padded(r), w, bias, stride.1, out);
-            }
-            return (rows, cols);
-        }
-        // A few frames at a time, so that their patches stay in the cache.
+        let out = &mut room(out, skip + rows * cols * self.n)[skip..];
+        let (line, wide) = (self.size * from, f * from);
         let (out, desks) = (Shared::new(out), Shared::new(desks));
+        // A few frames at a time, so that their patches stay in the cache.
         team.run(rows.div_ceil(4), &|block, me| {
-            let n = 4.min(rows - block * 4) * cols;
+            let n = 4.min(rows - block * 4);
             // SAFETY: each block has one task, and each thread its desk.
-            let (out, desk) = unsafe { (out.part(block * 4 * cols * self.n, n * self.n), &mut desks.part(me, 1)[0]) };
-            let patches = room(&mut desk.a, n * self.k);
+            let (out, desk) = unsafe { (out.part(block * 4 * cols * self.n, n * cols * self.n), &mut desks.part(me, 1)[0]) };
+            let source = |r: usize, i: usize| &x[((block * 4 + r) * stride.0 + i) * wide..][..wide];
+            if let (Kernel::Float(w, bias), 1, 3, 8, 1) = (&self.weights, from, self.size, self.n, pad) {
+                let lines = room(&mut desk.a, 3 * (f + 2));
+                for (r, out) in out.chunks_exact_mut(cols * 8).enumerate() {
+                    for (i, to) in lines.chunks_exact_mut(f + 2).enumerate() {
+                        (to[0], to[f + 1]) = (0.0, 0.0);
+                        to[1..=f].copy_from_slice(source(r, i));
+                    }
+                    kern::first(lines, w, bias, stride.1, out);
+                }
+                return;
+            }
+            assert!(pad == 0);
+            let patches = room(&mut desk.a, n * cols * self.k);
             for (r, patches) in patches.chunks_exact_mut(cols * self.k).enumerate() {
-                let padded = padded(block * 4 + r);
-                for (c, to) in patches.chunks_exact_mut(self.k).enumerate() {
-                    for i in 0..self.size {
-                        to[i * line..][..line].copy_from_slice(&padded[i * wide + c * stride.1 * from..][..line]);
+                for i in 0..self.size {
+                    let lines = source(r, i);
+                    for (c, to) in patches.chunks_exact_mut(self.k).enumerate() {
+                        to[i * line..][..line].copy_from_slice(&lines[c * stride.1 * from..][..line]);
                     }
                 }
             }
-            self.apply(patches, n, out, &mut desk.q, &Team::new(1));
+            self.apply(patches, n * cols, out, &mut desk.q, &Team::new(1));
         });
         (rows, cols)
     }
@@ -597,79 +617,69 @@ impl Embed {
         let part = |p: &str, size| Patch::new(f, &format!("encoder_embed.{}", p), size);
         Embed {
             convs: [part("conv.0", 3), part("conv.4", 3), part("conv.7", 3)],
-            depth: f.floats("encoder_embed.convnext.depthwise_conv.weight"),
-            depth_bias: f.floats("encoder_embed.convnext.depthwise_conv.bias"),
+            depth: f.reals("encoder_embed.convnext.depthwise_conv.weight"),
+            depth_bias: f.reals("encoder_embed.convnext.depthwise_conv.bias"),
             wide: part("convnext.pointwise_conv1", 1),
             narrow: part("convnext.pointwise_conv2", 1),
             out: f.linear("encoder_embed.out"),
-            norm: f.floats("encoder_embed.out_norm.bias"),
-            gain: (f.floats("encoder_embed.out_norm.log_scale")[0] as f64).exp() as f32,
+            norm: f.reals("encoder_embed.out_norm.bias"),
+            gain: (f.reals("encoder_embed.out_norm.log_scale")[0].wide() as f64).exp() as f32,
         }
     }
 
     /// Gives the number of frames that it writes to `out`. A stream keeps three frames for later.
-    fn run(&self, x: &[f32], t: usize, past: &mut Past, streams: bool, w: &mut Work, out: &mut Vec<f32>) -> usize {
-        let Work { q, a, b, c, pack: wide, team, desks, .. } = w;
-        let (t, f) = self.convs[0].run(x, t, BANDS, (1, 1), 1, team, desks, a);
-        kern::share(&mut a[..t * f * 8], team, kern::swoosh_r);
-        let (t, f) = self.convs[1].run(a, t, f, (2, 2), 0, team, desks, b);
-        kern::share(&mut b[..t * f * 32], team, kern::swoosh_r);
-        let (t, f) = self.convs[2].run(b, t, f, (1, 2), 0, team, desks, a);
-        assert!(f == PLACES);
+    fn run(&self, x: &[Real], t: usize, past: &mut Past, streams: bool, w: &mut Work, out: &mut Vec<Real>) -> usize {
+        let Work { q, a, b, c, team, desks, .. } = w;
         let row = PLACES * CHANNELS;
-        kern::share(&mut a[..t * row], team, kern::swoosh_r);
-        let line = (PLACES + 6) * CHANNELS;
+        let (t, f) = self.convs[0].run(x, t, BANDS, (1, 1), 1, team, desks, a, 0);
+        kern::share(&mut a[..t * f * 8], team, kern::swoosh_r);
+        let (t, f) = self.convs[1].run(a, t, f, (2, 2), 0, team, desks, b, 0);
+        kern::share(&mut b[..t * f * 32], team, kern::swoosh_r);
+        // The image has room for the stream's past before it.
+        let (t, f) = self.convs[2].run(b, t, f, (1, 2), 0, team, desks, a, 3 * row);
+        assert!(f == PLACES);
+        kern::share(&mut a[3 * row..][..t * row], team, kern::swoosh_r);
         let made = if streams { t - 3 } else { t };
-        let kept = if streams { a[(made - 3) * row..made * row].to_vec() } else { Vec::new() };
-        // Some frames at a time, with three around them: the stream's past, or zeros, like the three
-        // frequencies on either side. Each frame's own row in `a` changes only after its last use here.
-        let image = room(b, (PART + 6) * line);
-        image.fill(0.0);
-        let place = |y: usize| y * line + 3 * CHANNELS;
-        if past.0.len() == 3 * row {
-            for y in 0..3 {
-                image[place(y)..][..row].copy_from_slice(&past.0[y * row..][..row]);
-            }
-        }
-        for y in 0..t.min(3) {
-            image[place(3 + y)..][..row].copy_from_slice(&a[y * row..][..row]);
-        }
-        for from in (0..made).step_by(4) {
-            let y = from % PART;
-            if y == 0 {
-                if from > 0 {
-                    image.copy_within(PART * line.., 0);
-                }
-                for i in 0..PART {
-                    let to = &mut image[place(6 + i)..][..row];
-                    match a[..t * row].chunks_exact(row).nth(from + 3 + i) {
-                        Some(new) => to.copy_from_slice(new),
-                        None => to.fill(0.0),
-                    }
-                }
-            }
-            // So few that the wide layer's output stays in the cache.
-            let n = (made - from).min(4);
+        let kept = if streams { a[made * row..(made + 3) * row].to_vec() } else { Vec::new() };
+        let early = if past.0.len() == 3 * row { 0 } else { 3 };
+        a[..past.0.len()].copy_from_slice(&past.0);
+        assert!(self.depth.len() == 49 * CHANNELS && self.depth_bias.len() == CHANNELS);
+        for from in (0..made).step_by(PART) {
+            let n = (made - from).min(PART);
             let hidden = room(c, n * row);
-            let (made, image) = (Shared::new(hidden), &*image);
-            team.run(n * PLACES, &|i, _| {
-                // SAFETY: each place has one task.
-                let o = unsafe { made.part(i * CHANNELS, CHANNELS) };
-                let near = &image[(y + i / PLACES) * line + i % PLACES * CHANNELS..][..6 * line + 7 * CHANNELS];
-                assert!(self.depth.len() == 49 * CHANNELS && self.depth_bias.len() == CHANNELS);
-                for c in (0..CHANNELS).step_by(8 * W) {
-                    // SAFETY: `near` has seven rows of seven frequencies, and the assertion covers the rest.
-                    unsafe {
-                        let (bias, w) = (self.depth_bias.as_ptr().add(c), self.depth.as_ptr().add(c));
-                        kern::taps(bias, near.as_ptr().add(c), line, 7, 7, w, CHANNELS, o.as_mut_ptr().add(c));
+            let (image, all, desks) = (&*a, Shared::new(hidden), Shared::new(&mut *desks));
+            // So few frames in a task that the wide layer's output stays in the cache.
+            team.run(n.div_ceil(4), &|task, me| {
+                let (first, n) = (from + task * 4, (n - task * 4).min(4));
+                // SAFETY: each frame has one task, and each thread its desk.
+                let (hidden, desk) = unsafe { (all.part(task * 4 * row, n * row), &mut desks.part(me, 1)[0]) };
+                for (i, o) in hidden.chunks_exact_mut(CHANNELS).enumerate() {
+                    let (y, x) = (first + i / PLACES, i % PLACES);
+                    // Seven frames by seven frequencies around this place, but for those that aren't there.
+                    let (top, bottom) = (early.max(y) - y, 7.min(t + 3 - y));
+                    let (left, right) = (3usize.saturating_sub(x), 7.min(PLACES + 3 - x));
+                    let near = &image[((y + top) * PLACES + x + left - 3) * CHANNELS..][..((bottom - top - 1) * PLACES + right - left) * CHANNELS];
+                    let w = &self.depth[(top * 7 + left) * CHANNELS..];
+                    for c in (0..CHANNELS).step_by(8 * W) {
+                        // SAFETY: `near` ends with the last input, and the assertion covers the weights.
+                        unsafe {
+                            let (bias, w) = (self.depth_bias.as_ptr().add(c), w.as_ptr().add(c));
+                            kern::taps(bias, near.as_ptr().add(c), row, bottom - top, right - left, w, CHANNELS, 7 * CHANNELS, o.as_mut_ptr().add(c));
+                        }
                     }
                 }
+                let alone = Team::new(1);
+                let wide = room(&mut desk.a, n * PLACES * self.wide.n);
+                self.wide.apply(hidden, n * PLACES, wide, &mut desk.q, &alone);
+                kern::swoosh_l(wide);
+                self.narrow.apply(wide, n * PLACES, hidden, &mut desk.q, &alone);
             });
-            let wide = room(wide, n * PLACES * self.wide.n);
-            self.wide.apply(hidden, n * PLACES, wide, q, team);
-            kern::share(wide, team, kern::swoosh_l);
-            self.narrow.apply(wide, n * PLACES, hidden, q, team);
-            kern::zip(&mut a[from * row..][..n * row], hidden, |x, y| x + y);
+            // Each frame takes the place of the one three before it, which nothing needs any more.
+            for i in 0..n {
+                let (to, new) = a[(from + i) * row..].split_at_mut(row);
+                to.copy_from_slice(&new[2 * row..][..row]);
+                kern::zip(to, &hidden[i * row..][..row], |x, y| x + y);
+            }
         }
         past.0 = kept;
         let out = room(out, made * self.out.n);
@@ -685,14 +695,14 @@ struct Stack {
     layers: Vec<Layer>,
     /// The frames that become one, and their weights.
     factor: usize,
-    down: Vec<f32>,
-    bypass: Vec<f32>,
+    down: Vec<Real>,
+    bypass: Vec<Real>,
 }
 
 pub struct Encoder {
     embed: Embed,
     stacks: Vec<Stack>,
-    down: Vec<f32>,
+    down: Vec<Real>,
     pub modes: Vec<Mode>,
 }
 
@@ -721,22 +731,29 @@ pub struct State {
     /// For each stack, those of its layers.
     layers: Vec<Vec<LayerPast>>,
     work: Work,
-    x: Vec<f32>,
-    small: Vec<f32>,
+    x: Vec<Real>,
+    small: Vec<Real>,
+    /// The encodings of distances, from -(`before` - 1).
+    places: Vec<Real>,
+    before: usize,
 }
 
-/// Weighted sums of `n` frames. The last one stands for those that are missing.
-fn shrink(x: &[f32], t: usize, dim: usize, weights: &[f32], out: &mut Vec<f32>) -> usize {
+/// Weighted sums of as many frames as there are weights, of their first `dim` channels. The last one stands
+/// for those that are missing.
+fn shrink(x: &[Real], t: usize, full: usize, dim: usize, weights: &[Real], out: &mut Vec<Real>, team: &Team) -> usize {
     let n = weights.len();
     let made = t.div_ceil(n);
-    for (i, to) in room(out, made * dim).chunks_exact_mut(dim).enumerate() {
+    let all = Shared::new(room(out, made * dim));
+    each_row(team, made, |i| {
+        // SAFETY: each row has one task.
+        let to = unsafe { all.part(i * dim, dim) };
         to.fill(0.0);
         for (k, scale) in weights.iter().enumerate() {
-            let from = &x[(i * n + k).min(t - 1) * dim..][..dim];
-            let scale = F::splat(*scale);
+            let from = &x[(i * n + k).min(t - 1) * full..][..dim];
+            let scale = V::splat(*scale);
             kern::zip(to, from, |a, b| b.fuse(scale, a));
         }
-    }
+    });
     made
 }
 
@@ -756,16 +773,16 @@ impl Encoder {
             let layers = (0..c[3 + s]).map(|l| Layer::new(f, &format!("{}.{}", s, l), c[3 + n + s] as usize)).collect();
             let factor = c[3 + 2 * n + s] as usize;
             let (down, bypass) = if s == 0 {
-                (Vec::new(), Vec::new())
+                (vec![1.0], Vec::new())
             } else {
-                (f.floats(&format!("down.{}", s)), f.floats(&format!("encoder.encoders.{}.out_combiner.bypass_scale", s)))
+                (f.reals(&format!("down.{}", s)), f.reals(&format!("encoder.encoders.{}.out_combiner.bypass_scale", s)))
             };
             stacks.push(Stack { layers, factor, down, bypass });
         }
         Encoder {
             embed: Embed::new(f),
             stacks,
-            down: f.floats(&format!("down.{}", n)),
+            down: f.reals(&format!("down.{}", n)),
             modes: ["", "live."].iter().filter(|m| f.find(&format!("{}config", m)).is_some()).map(|m| Mode::new(f, m)).collect(),
         }
     }
@@ -773,55 +790,57 @@ impl Encoder {
     /// Encodes `t` frames of 80 features each, a chunk or a whole recording. Gives a row for each 40 ms.
     pub fn run(&self, features: &[f32], t: usize, mode: &Mode, state: &mut State) -> Vec<f32> {
         let streams = mode.chunk > 0;
-        let State { embed, layers, work, x, small } = state;
+        let State { embed, layers, work, x, small, places, before } = state;
         if t < 9 {
             return Vec::new();
         }
-        let t = self.embed.run(features, t, embed, streams, work, x);
+        small.clear();
+        small.extend(features.iter().map(|v| Real::of(*v)));
+        let t = self.embed.run(small, t, embed, streams, work, x);
         if layers.is_empty() {
             *layers = self.stacks.iter().map(|s| vec![LayerPast::default(); s.layers.len()]).collect();
         }
-        let mut dim = self.embed.out.n;
-        // The widest stack's channels, each from the last stack that has it.
-        let full = mode.out.k;
-        let mut joined = vec![0f32; t * full];
-        for ((i, stack), pasts) in self.stacks.iter().enumerate().zip(layers) {
-            let wide = stack.layers[0].dim;
-            if wide != dim {
-                let mut fit = vec![0f32; t * wide];
-                let same = wide.min(dim);
-                for (to, from) in fit.chunks_exact_mut(wide).zip(x.chunks_exact(dim)) {
-                    to[..same].copy_from_slice(&from[..same]);
-                }
-                *x = fit;
-                dim = wide;
+        // A row has a place for each channel of the widest stack, and a stack changes only its own. So at the end
+        // each channel is from the last stack that has it.
+        let (full, mut dim) = (mode.out.k, self.embed.out.n);
+        let mut all = vec![Real::default(); t * full];
+        for (to, from) in all.chunks_exact_mut(full).zip(x.chunks_exact(dim)) {
+            to[..dim].copy_from_slice(from);
+        }
+        for (stack, pasts) in self.stacks.iter().zip(layers) {
+            let had = std::mem::replace(&mut dim, stack.layers[0].dim);
+            if had < dim {
+                all.chunks_exact_mut(full).for_each(|row| row[had..dim].fill(0.0));
             }
             let left = mode.left / stack.factor;
-            let shrunk = stack.factor > 1;
-            let n = if shrunk { shrink(x, t, dim, &stack.down, small) } else { t };
-            let y = if shrunk { &mut small[..n * dim] } else { &mut x[..n * dim] };
+            let n = shrink(&all, t, full, dim, &stack.down, small, &work.team);
+            let y = &mut small[..n * dim];
             let known = pasts[0].key.0.len() / (stack.layers[0].heads * KEY);
             let sources = known.min(left) + n;
             let same = pasts[0].distances == sources + n - 1;
-            let table = if same { Vec::new() } else { positions(sources, n) };
-            for (layer, past) in stack.layers.iter().zip(pasts) {
-                layer.run(y, n, &table, left, past, work);
+            // The first stack has the most frames, so the others find theirs in its table, and so do later chunks.
+            if !same && (sources > *before || *before + n - 1 > places.len() / PE) {
+                *before = left + n;
+                *places = positions(*before, n, &work.team);
             }
-            if shrunk {
-                for (y, to) in x[..t * dim].chunks_exact_mut(dim).enumerate() {
-                    let from = &small[y / stack.factor * dim..][..dim];
+            let table = if same { &[] } else { &places[(*before - sources) * PE..][..(sources + n - 1) * PE] };
+            for (layer, past) in stack.layers.iter().zip(pasts) {
+                layer.run(y, n, table, left, past, work);
+            }
+            let (all, y) = (Shared::new(&mut all), &*y);
+            each_row(&work.team, t, |i| {
+                // SAFETY: each row has one task.
+                let (to, from) = (unsafe { all.part(i * full, dim) }, &y[i / stack.factor * dim..][..dim]);
+                if stack.factor == 1 {
+                    to.copy_from_slice(from);
+                } else {
                     for c in 0..dim {
                         to[c] += (from[c] - to[c]) * stack.bypass[c];
                     }
                 }
-            }
-            if self.stacks[i + 1..].iter().all(|later| later.layers[0].dim < dim) {
-                for (to, from) in joined.chunks_exact_mut(full).zip(x.chunks_exact(dim)) {
-                    to[..dim].copy_from_slice(from);
-                }
-            }
+            });
         }
-        let t = shrink(&joined, t, full, &self.down, small);
+        let t = shrink(&all, t, full, full, &self.down, small, &work.team);
         let mut out = vec![0f32; t * mode.out.n];
         mode.out.run(small, t, &mut out, &mut work.q, &work.team);
         out

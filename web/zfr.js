@@ -38,9 +38,10 @@ const shared = () => {
 export class Zfr {
   /**
    * `model` is a Response, a Blob (such as a File of the origin's private file system) or an ArrayBuffer.
-   * `get` fetches one of the .wasm files by its name.
+   * `get` fetches one of the .wasm files by its name. `base`, in any of these forms, is the model that a small file
+   * from tools/over.py needs.
    */
-  static async load(model, get, threads = globalThis.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency) : 1) {
+  static async load(model, get, threads = globalThis.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency) : 1, base) {
     let memory = threads > 1 ? shared() : undefined
     if (!memory) threads = 1
     const helpers = []
@@ -68,19 +69,24 @@ export class Zfr {
       helper.postMessage({ module, memory })
       helpers.push(helper)
     }))
-    const whole = model instanceof ArrayBuffer || ArrayBuffer.isView(model)
-    const blob = whole ? undefined : model instanceof Response ? await model.blob() : model
-    const size = blob ? blob.size : model.byteLength
-    const at = x.zfr_alloc(size)
-    const put = (part, to) => new Uint8Array((memory ?? x.memory).buffer).set(part, to)
-    if (whole) put(new Uint8Array(model.buffer ?? model, model.byteOffset ?? 0, size), at)
-    else {
-      // In parts, so that the page doesn't hold the model twice.
-      const reader = blob.stream().getReader()
-      for (let to = at, part; (part = (await reader.read()).value); to += part.length) put(part, to)
+    /** Puts a file into the engine's memory: its place and size. */
+    const place = async file => {
+      const whole = file instanceof ArrayBuffer || ArrayBuffer.isView(file)
+      const blob = whole ? undefined : file instanceof Response ? await file.blob() : file
+      const size = blob ? blob.size : file.byteLength
+      const at = x.zfr_alloc(size)
+      const put = (part, to) => new Uint8Array((memory ?? x.memory).buffer).set(part, to)
+      if (whole) put(new Uint8Array(file.buffer ?? file, file.byteOffset ?? 0, size), at)
+      else {
+        // In parts, so that the page doesn't hold the model twice.
+        const reader = blob.stream().getReader()
+        for (let to = at, part; (part = (await reader.read()).value); to += part.length) put(part, to)
+      }
+      return [at, size]
     }
+    const files = [...(base ? await place(base) : []), ...await place(model)]
     await Promise.all(ready)
-    const engine = x.zfr_load(at, size, threads)
+    const engine = base ? x.zfr_load_over(...files, threads) : x.zfr_load(...files, threads)
     if (!engine) throw new Error('not a .zfr model of this version')
     return new Zfr(x, memory ?? x.memory, engine, threads, helpers)
   }

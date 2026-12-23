@@ -78,26 +78,32 @@ impl Engine {
         self.step(s, true);
     }
 
-    fn step(&self, s: &mut Stream, done: bool) {
+    /// Turns samples into features.
+    fn listen(&self, s: &mut Stream, done: bool) {
         let to = Fbank::count(s.base + s.samples.len(), done);
         if to > s.frames {
-            self.fbank.run(&s.samples, s.base, s.frames, to, &mut s.features);
+            self.fbank.run(&s.samples, s.base, s.frames, to, &mut s.features, &s.team);
             s.frames = to;
             let keep = Fbank::start(to).saturating_sub(s.base).min(s.samples.len());
             s.samples.drain(..keep);
             s.base += keep;
         }
+    }
+
+    fn step(&self, s: &mut Stream, done: bool) {
         let mode = self.of(s);
         let chunk = mode.chunk;
         let team = s.team.clone();
         if chunk == 0 {
             team.gather(|| {
+                self.listen(s, done);
                 let rows = self.encoder.run(&s.features, s.features.len() / BANDS, mode, &mut s.state);
                 self.transducer.run(&rows, &mut s.search);
             });
             s.features.clear();
             return;
         }
+        self.listen(s, done);
         // sherpa-onnx waits for one frame more than a chunk reads.
         let reads = chunk + AHEAD;
         while s.features.len() / BANDS > reads {

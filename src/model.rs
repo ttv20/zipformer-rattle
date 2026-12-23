@@ -1,5 +1,6 @@
 //! Reads the flat file that tools/convert.py writes. The matrices stay in it, and run from there.
 
+use crate::kern::{Number, Real};
 use crate::linear::{self, Linear, PANEL};
 use crate::unpack::unpack;
 use std::sync::Arc;
@@ -77,12 +78,17 @@ impl Bytes {
         unsafe { Bytes::new(at, size, free) }
     }
 
-    /// The bytes of the file that the engine runs from, if these are the small one's.
-    pub fn whole(self, threads: usize) -> Result<Bytes, String> {
+    /// The bytes of the file that the engine runs from, if these are the small one's. Some small files need
+    /// `base`, the model that they were made from.
+    pub fn whole(self, base: Option<Bytes>, threads: usize) -> Result<Bytes, String> {
         if !intact(self.all()) {
             return Err("the model is damaged".to_string());
         }
-        if self.all().starts_with(b"ZFP1") { unpack(self.all(), threads).map(Bytes::own) } else { Ok(self) }
+        if !self.all().starts_with(b"ZFP1") {
+            return Ok(self);
+        }
+        let base = base.map(|b| b.whole(None, threads)).transpose()?;
+        unpack(self.all(), base.as_ref().map(|b| b.all()), threads).map(Bytes::own)
     }
 
     pub fn all(&self) -> &[u8] {
@@ -128,9 +134,14 @@ fn intact(d: &[u8]) -> bool {
     if !d[end..].starts_with(b"SUM1") {
         return true;
     }
+    word(d, end + 8) == adler(&d[..word(d, end + 4).min(end)]) as usize
+}
+
+/// The Adler-32 of some bytes.
+pub fn adler(d: &[u8]) -> u32 {
     let (mut a, mut b) = (1u32, 0u32);
     // As many as fit in 32 bits.
-    for part in d[..word(d, end + 4).min(end)].chunks(5552) {
+    for part in d.chunks(5552) {
         for v in part {
             a += *v as u32;
             b += a;
@@ -138,7 +149,7 @@ fn intact(d: &[u8]) -> bool {
         a %= 65521;
         b %= 65521;
     }
-    word(d, end + 8) == (b << 16 | a) as usize
+    b << 16 | a
 }
 
 /// What a file has, by the table at its start.
@@ -178,7 +189,7 @@ pub fn table(data: &[u8]) -> Result<Vec<Tensor>, String> {
 impl File {
     /// `threads` help if this is a small file, which has to be unpacked.
     pub fn new(bytes: Bytes, threads: usize) -> Result<File, String> {
-        let bytes = bytes.whole(threads)?;
+        let bytes = bytes.whole(None, threads)?;
         let tensors = table(bytes.all())?;
         for t in tensors.iter().filter(|t| t.kind == 1) {
             // SAFETY: the matrix is inside the file, which nobody else has yet.
@@ -208,6 +219,11 @@ impl File {
         self.bytes(name).chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
     }
 
+    /// The same, in what the encoder computes in.
+    pub fn reals(&self, name: &str) -> Vec<Real> {
+        self.floats(name).into_iter().map(Real::of).collect()
+    }
+
     pub fn words(&self, name: &str) -> Vec<i32> {
         self.bytes(name).chunks_exact(4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
     }
@@ -223,8 +239,8 @@ impl File {
 /// Writes the file that the engine runs from, out of a small one. An app that does this once then loads
 /// in no time, and has the weights in the system's cache and not in its own memory.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn unpacked(from: &str, to: &str) -> Result<(), String> {
-    let all = Bytes::open(from)?.whole(4)?;
+pub fn unpacked(from: &str, base: Option<&str>, to: &str) -> Result<(), String> {
+    let all = Bytes::open(from)?.whole(base.map(Bytes::open).transpose()?, 4)?;
     table(all.all())?;
     // Under another name until it is whole.
     let part = format!("{}.part", to);

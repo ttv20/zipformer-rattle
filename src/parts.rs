@@ -54,7 +54,7 @@ pub unsafe extern "C" fn zfr_encode(engine: *const Engine, parts: *mut Parts, sa
     let samples = unsafe { std::slice::from_raw_parts(samples, count) };
     let to = Fbank::count(count, true);
     let mut features = Vec::new();
-    e.fbank.run(samples, 0, 0, to, &mut features);
+    e.fbank.run(samples, 0, 0, to, &mut features, &p.team);
     let mode = &e.encoder.modes[e.mode(false)];
     let mut state = State::new(p.team.clone());
     let team = p.team.clone();
