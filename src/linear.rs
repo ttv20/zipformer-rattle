@@ -43,7 +43,7 @@ pub fn regroup(w: &mut [i8]) {
 }
 
 /// For tools/shrink.py: where each layer's weights are in the file, the sum of its rows'
-/// products with themselves, and how many rows there were.
+/// products with themselves and then of the rows, and how many rows there were.
 #[cfg(feature = "calibrate")]
 pub static SEEN: std::sync::Mutex<Vec<(usize, Vec<f32>, usize)>> = std::sync::Mutex::new(Vec::new());
 
@@ -52,14 +52,15 @@ fn see(x: &[f32], t: usize, k: usize, of: usize) {
     let mut all = SEEN.lock().unwrap();
     let i = all.iter().position(|s| s.0 == of).unwrap_or(all.len());
     if i == all.len() {
-        all.push((of, vec![0f32; k * k], 0));
+        all.push((of, vec![0f32; k * k + k], 0));
     }
     let turned: Vec<f32> = (0..k * t).map(|i| x[i % t * k + i / t]).collect();
     let (mut packed, mut made) = (vec![0f32; t * k.next_multiple_of(NR)], vec![0f32; k * k]);
     pack_rows::<NR>(x, k, t, k, &mut packed);
     // SAFETY: `made` has k rows of k.
     unsafe { gemm::<NR>(&turned, t, k, &packed, t, k, made.as_mut_ptr(), k) };
-    zip(&mut all[i].1, &made, |a, b| a + b);
+    zip(&mut all[i].1[..k * k], &made, |a, b| a + b);
+    x.chunks_exact(k).for_each(|row| zip(&mut all[i].1[k * k..], row, |a, b| a + b));
     all[i].2 += t;
 }
 
@@ -83,7 +84,14 @@ impl Linear {
         self.go::<Real, Real, true, false>(x, t, out, q, team);
     }
 
-    /// The same for at most `ROWS` rows, each with a range of its own, so that it doesn't depend on the others. For diarization-rust.
+    /// `run` for at most `ROWS` rows, each with a range of its own, so that it doesn't depend on the others. For zapformer-rust.
+    #[allow(dead_code)]
+    pub fn run_each<A: Number, B: Number>(&self, x: &[A], t: usize, out: &mut [B], q: &mut Vec<Q>, team: &Team) {
+        assert!(t <= ROWS);
+        self.go::<A, B, false, true>(x, t, out, q, team);
+    }
+
+    /// The same for `add`. For diarization-rust.
     #[allow(dead_code)]
     pub fn add_each(&self, x: &[Real], t: usize, out: &mut [Real], q: &mut Vec<Q>, team: &Team) {
         assert!(t <= ROWS);
@@ -133,27 +141,21 @@ impl Linear {
                         let (b0, b1) = (ld(bias), ld(bias.add(W)));
                         let sums = self.sums.as_ptr().add(p * NR).cast::<I>();
                         let scale = self.scale.as_ptr().add(p * NR);
+                        // Out of the loop, as the compiler can't know that nothing in it changes them.
+                        let of = |(step, zero): (f32, i32)| (offsets(sums, zero), (ld(scale) * F::splat(step), ld(scale.add(W)) * F::splat(step)));
+                        let same = of(ranges[0]);
                         for i in 0..rows {
-                            let (step, zero) = ranges[if OWN { r + i } else { 0 }];
-                            let (z0, z1) = offsets(sums, zero);
-                            let (s0, s1) = (ld(scale) * F::splat(step), ld(scale.add(W)) * F::splat(step));
+                            let ((z0, z1), (s0, s1)) = if OWN { of(ranges[r + i]) } else { same };
                             let lo = B::Lanes::narrow(to_float(acc[2 * i] - z0).fuse(s0, b0));
                             let hi = B::Lanes::narrow(to_float(acc[2 * i + 1] - z1).fuse(s1, b1));
                             let o = out.at((r + i) * n + p * NR);
-                            let mut tail = [B::default(); NR];
-                            let to = if cols == NR { o } else { tail.as_mut_ptr() };
-                            if ADD {
-                                if cols < NR {
-                                    std::ptr::copy_nonoverlapping(o, to, cols);
-                                }
-                                st(to, ld(to) + lo);
-                                st(to.add(W), ld(to.add(W)) + hi);
+                            if cols == NR {
+                                put::<B, ADD>(o, lo, hi);
                             } else {
-                                st(to, lo);
-                                st(to.add(W), hi);
-                            }
-                            if cols < NR {
-                                std::ptr::copy_nonoverlapping(to, o, cols);
+                                let mut tail = [B::default(); NR];
+                                std::ptr::copy_nonoverlapping(o, tail.as_mut_ptr(), cols);
+                                put::<B, ADD>(tail.as_mut_ptr(), lo, hi);
+                                std::ptr::copy_nonoverlapping(tail.as_ptr(), o, cols);
                             }
                         }
                     }
@@ -164,8 +166,18 @@ impl Linear {
     }
 }
 
+/// Writes a panel's columns of a row, or adds to them.
+#[inline(always)]
+unsafe fn put<T: Number, const ADD: bool>(to: *mut T, lo: T::Lanes, hi: T::Lanes) {
+    unsafe {
+        let (lo, hi) = if ADD { (ld(to) + lo, ld(to.add(W)) + hi) } else { (lo, hi) };
+        st(to, lo);
+        st(to.add(W), hi);
+    }
+}
+
 /// The most rows that a kernel takes.
-const ROWS: usize = 8;
+pub const ROWS: usize = 8;
 /// A kernel's sums for each row: two vectors, of a panel's columns.
 type Sums = [I; 2 * ROWS];
 

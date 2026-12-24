@@ -534,18 +534,19 @@ pub unsafe fn taps(bias: *const Real, x: *const Real, line: usize, rows: usize, 
     unsafe { sums!(0 a, 1 b, 2 c, 3 d, 4 e, 5 f, 6 g, 7 h); }
 }
 
-/// One frame of the first convolution: 3 by 3 inputs of one channel to 8. `x` has three lines, and `w`
-/// is from `pack_rows`.
+/// One frame of the first convolution: 3 by 3 inputs of one channel to as many as `bias` has. `x` has three lines,
+/// and `w` is from `pack_rows`.
 #[inline(never)]
 pub fn first(x: &[Real], w: &[Real], bias: &[Real], out: &mut [Real]) {
-    let (line, cols) = (x.len() / 3, out.len() / 8);
-    assert!(cols > 0 && line >= cols + 2 && w.len() >= 8 * NR + 8 && bias.len() >= 8);
+    let n = bias.len();
+    let (line, cols) = (x.len() / 3, out.len() / n);
+    assert!(n % W == 0 && cols > 0 && line >= cols + 2 && w.len() >= 9 * n.next_multiple_of(NR));
     for c in 0..cols {
-        for v in (0..8).step_by(W) {
-            // SAFETY: the assertion covers three inputs of each line, nine rows of weights and 8 numbers of `out`.
+        for v in (0..n).step_by(W) {
+            // SAFETY: the assertion covers three inputs of each line, nine rows of weights and `n` numbers of `out`.
             unsafe {
                 let mut p = x.as_ptr().add(c);
-                let mut q = w.as_ptr().add(v);
+                let mut q = w.as_ptr().add(v / NR * 9 * NR + v % NR);
                 let mut all = ld(bias.as_ptr().add(v));
                 for _ in 0..3 {
                     for j in 0..3 {
@@ -554,7 +555,7 @@ pub fn first(x: &[Real], w: &[Real], bias: &[Real], out: &mut [Real]) {
                     }
                     p = p.wrapping_add(line);
                 }
-                st(out.as_mut_ptr().add(c * 8 + v), all);
+                st(out.as_mut_ptr().add(c * n + v), all);
             }
         }
     }

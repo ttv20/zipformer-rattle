@@ -7,7 +7,8 @@ calibration recordings (some 20 minutes of speech at 16 kHz) don't have to have 
 bytes without costing much accuracy:
 
 - GPTQ: each layer's inputs are rounded one after another, and the later ones make up for the errors of
-  those before them, by what the calibration says about which inputs go together.
+  those before them, by what the calibration says about which inputs go together. The bias makes up for the
+  mean of the errors.
 - A layer has one step for all of its weights, and a range coder keeps the codes. Common ones, near 0,
   take a bit or two, and rare large ones take more. So nothing has to be cut to a few levels.
 - Layers that the words depend on more get smaller steps (`SHARE`), and those that pick the words stay whole.
@@ -21,7 +22,7 @@ import argparse, re, struct, subprocess, tempfile, zlib
 from multiprocessing import Pool
 from pathlib import Path
 import numpy as np, scipy.linalg as sl
-from zfr import checksum, load, matrix, pack
+from zfr import checksum, load, matrix, pack, table
 
 # Each kind of layer's step, by the encoder's stack. Out of the change in the words' probabilities when
 # only those layers were rounded, in Zipformer2 66M.
@@ -69,13 +70,17 @@ def gptq(w, h, step, block=48):
 
 
 def shrink(job):
+    """One layer's codes and step, and what its bias gets to make up for the mean of the errors. `size` is what the noise may
+    be, as a part of the output."""
     name, w, seen, size = job
     k = len(w)
-    h = np.fromfile(seen, 'f4').reshape(k, k).astype('f8')
-    h = (h + h.T) / 2
+    h, mean = np.split(np.fromfile(seen, 'f4').astype('f8'), [k * k])
+    h = h.reshape(k, k)
+    h = (h + h.T) / 2 - np.outer(mean, mean)
     power = (w * (h @ w)).sum() / w.shape[1]
-    step = max(size * share(name) * np.sqrt(12 * power / np.trace(h)), np.abs(w).max() / 127)
-    return name, gptq(w.copy(), h, step), step
+    step = max(size * np.sqrt(12 * power / np.trace(h)), np.abs(w).max() / 127)
+    codes = gptq(w.copy(), h, step)
+    return name, codes, step, mean @ (w - codes * step)
 
 
 LANES, CHUNK = 8, 1 << 16
@@ -167,28 +172,28 @@ def write(path, head, kept, size):
     print(path, len(out), 'bytes, from', size)
 
 
-def main():
+def main(tool, share, whole, step=0.10):
+    """`tool` is a calibrate build, `whole` are the layers that stay as they are, and `step` is the default."""
     a = argparse.ArgumentParser()
     a.add_argument('model')
     a.add_argument('out')
     a.add_argument('sounds', nargs='+')
-    a.add_argument('--step', type=float, default=0.10)
+    a.add_argument('--step', type=float, default=step)
     a = a.parse_args()
     t = load(a.model)
-    where = {name: at for name, at, _ in pack(t)[2]}
-    layers = [k[:-2] for k in t if k.endswith('.w') and k[:-2] not in WHOLE]
+    where = {name: at for name, _, _, at in table(Path(a.model).read_bytes())}
+    layers = [k[:-2] for k in t if k.endswith('.w') and k[:-2] not in whole]
     layers.sort(key=lambda k: -t[k + '.w'].size)
-    with tempfile.TemporaryDirectory() as folder, Pool() as pool:
-        tool = Path(__file__).parent.parent / 'build/zfr-calibrate'
+    with tempfile.TemporaryDirectory() as folder, Pool(len(os.sched_getaffinity(0))) as pool:
         subprocess.run([tool, a.model, *a.sounds], check=True, env={**os.environ, 'SEEN': folder}, stdout=subprocess.DEVNULL)
         real = lambda k: t[k + '.w'].astype('f8') * t[k + '.s'][:t[k + '.w'].shape[1]]
-        jobs = ((k, real(k), f'{folder}/{where[k + ".w"]}', a.step) for k in layers)
-        for name, codes, step in pool.imap_unordered(shrink, jobs):
-            matrix(t, name, codes, step, t[name + '.b'][:codes.shape[1]])
+        jobs = ((k, real(k), f'{folder}/{where[k + ".w"]}', a.step * share(k)) for k in layers)
+        for name, codes, step, more in pool.imap_unordered(shrink, jobs):
+            matrix(t, name, codes, step, t[name + '.b'][:codes.shape[1]] + more)
         head, size, parts = pack(t)
         kept = pool.map(keep, [(k, v, t.get(k)[:t[k[:-1] + 'w'].shape[1]] if k.endswith('.s') else None) for k, _, v in parts], chunksize=8)
     write(a.out, struct.pack('<4sIQ', b'ZFP1', len(head), size) + head, kept, size)
 
 
 if __name__ == '__main__':
-    main()
+    main(Path(__file__).parent.parent / 'build/zfr-calibrate', share, WHOLE)
