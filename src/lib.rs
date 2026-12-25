@@ -21,11 +21,14 @@ mod kern;
 mod linear;
 mod model;
 mod parts;
+mod phrases;
 mod search;
 mod team;
 mod unpack;
 
 use engine::{Engine, Stream};
+use phrases::Phrases;
+use std::sync::Arc;
 
 pub struct Handle {
     stream: Stream,
@@ -121,6 +124,32 @@ fn handle(engine: Result<Engine, String>) -> *mut Engine {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zfr_tail(engine: *const Engine, live: bool) -> f32 {
     unsafe { &*engine }.tail(live)
+}
+
+/// Phrases to prefer, one on a line, of which each may have a weight.
+///
+/// # Safety
+/// `text` ends in 0, and `weights` has a number for each of its lines, or is null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zfr_phrases(text: *const std::ffi::c_char, weights: *const f32) -> *const Phrases {
+    let text = unsafe { std::ffi::CStr::from_ptr(text) }.to_string_lossy();
+    let weight = |i| if weights.is_null() { 1.0 } else { unsafe { *weights.add(i) } };
+    Arc::into_raw(Arc::new(Phrases::new(text.split('\n').enumerate().map(|(i, line)| (line, weight(i))))))
+}
+
+/// # Safety
+/// `phrases` is from `zfr_phrases`, here and below, and isn't used again. Streams that have it may go on.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zfr_phrases_end(phrases: *const Phrases) {
+    drop(unsafe { Arc::from_raw(phrases) });
+}
+
+/// # Safety
+/// `stream` is from `zfr_stream`, and has had no sound yet.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zfr_prefer(stream: *mut Handle, phrases: *const Phrases) {
+    unsafe { Arc::increment_strong_count(phrases) };
+    unsafe { &mut *stream }.stream.search.phrases = Some(unsafe { Arc::from_raw(phrases) });
 }
 
 /// # Safety

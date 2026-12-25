@@ -1,4 +1,4 @@
-//! zfr MODEL.zfr [--live] [--beam N] [--threads N] [--tail SECONDS] [--repeat N] [--times] SOUND...
+//! zfr MODEL.zfr [--live] [--beam N] [--threads N] [--tail SECONDS] [--repeat N] [--times] [--phrases FILE] SOUND...
 //! zfr --unpack SMALL.zfp MODEL.zfr [BASE]
 //!
 //! Transcribes WAV files at 16 kHz, or raw little-endian f32 samples in files that end in .f32.
@@ -11,10 +11,12 @@ mod fbank;
 mod kern;
 mod linear;
 mod model;
+mod phrases;
 mod search;
 mod team;
 mod unpack;
 
+use std::sync::Arc;
 use std::time::Instant;
 
 fn sound(path: &str) -> Result<Vec<f32>, String> {
@@ -64,6 +66,7 @@ fn run() -> Result<(), String> {
         return model::unpacked(&args[1], args.get(3).map(|a| a.as_str()), &args[2]);
     }
     let (mut beam, mut threads, mut tail, mut repeat, mut live, mut times) = (4usize, 1usize, None, 1usize, false, false);
+    let mut prefer: Option<Arc<phrases::Phrases>> = None;
     let mut files: Vec<String> = Vec::new();
     let mut rest = args.into_iter();
     while let Some(a) = rest.next() {
@@ -73,12 +76,16 @@ fn run() -> Result<(), String> {
             "--tail" => tail = Some(number::<f32>(&a, rest.next())?),
             "--repeat" => repeat = number::<usize>(&a, rest.next())?.max(1),
             "--live" => live = true,
+            "--phrases" => {
+                let text = std::fs::read_to_string(rest.next().unwrap_or_default()).map_err(|e| format!("--phrases: {}", e))?;
+                prefer = Some(Arc::new(phrases::Phrases::new(text.lines().map(|line| (line, 1.0)))));
+            }
             "--times" => times = true,
             _ => files.push(a),
         }
     }
     if files.len() < 2 {
-        return Err("usage: zfr MODEL.zfr [--live] [--beam N] [--threads N] [--tail SECONDS] [--repeat N] [--times] SOUND...".to_string());
+        return Err("usage: zfr MODEL.zfr [--live] [--beam N] [--threads N] [--tail SECONDS] [--repeat N] [--times] [--phrases FILE] SOUND...".to_string());
     }
     let start = Instant::now();
     let engine = engine::Engine::new(model::Bytes::open(&files[0])?, threads)?;
@@ -87,10 +94,15 @@ fn run() -> Result<(), String> {
         let x = sound(path)?;
         let silence = vec![0f32; (tail.unwrap_or(engine.tail(live)) * 16000.0) as usize];
         let (mut first, mut best) = (0f64, f64::MAX);
-        let mut stream = engine.stream(beam, threads, live);
+        let open = || {
+            let mut stream = engine.stream(beam, threads, live);
+            stream.search.phrases = prefer.clone();
+            stream
+        };
+        let mut stream = open();
         for n in 0..repeat {
             if n > 0 {
-                stream = engine.stream(beam, threads, live);
+                stream = open();
             }
             let start = Instant::now();
             for part in x.chunks(1600) {

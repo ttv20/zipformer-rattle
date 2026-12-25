@@ -21,7 +21,7 @@ build/zfr-x86 build/en.zfr --live sherpa-onnx-streaming-zipformer-en-2023-06-26/
 # AFTER EARLY NIGHTFALL THE YELLOW LAMPS WOULD LIGHT UP HERE AND THERE THE SQUALID QUARTER OF THE BROTHELS
 ```
 
-`--live` is for streaming models. Without it, use an offline one, such as `sherpa-onnx-zipformer-en-2023-06-26`. Sound is WAV at 16 kHz, or raw `f32` samples in a `.f32` file. Other options are `--beam N`, `--threads N`, `--times`, `--tail SECONDS` and `--repeat N`.
+`--live` is for streaming models. Without it, use an offline one, such as `sherpa-onnx-zipformer-en-2023-06-26`. Sound is WAV at 16 kHz, or raw `f32` samples in a `.f32` file. Other options are `--beam N`, `--threads N`, `--times`, `--tail SECONDS`, `--repeat N` and `--phrases FILE`, with one on a line.
 
 ## Which models run
 
@@ -49,6 +49,7 @@ INT8 ONNX exports of icefall's Zipformer2 transducers with the "66M" layer sizes
 - **Python, on Windows and Linux:** `python/zfr.py` calls the library through `ctypes`, and picks the AVX-VNNI build where the processor has it.
 - **More than the text:** after `zfr_detail`, `zfr_paths` also gives the paths that left the beam or came second, for alternatives to words, and for each token when it was emitted and how sure the model was of it. `zfr_score` tells how well given texts fit a part of the sound. The text stays the same.
 - **More alternatives:** `zfr_distinct` keeps the beam full of different texts, where the usual search may have fewer once it merges those that are equal. The text may then differ from that of a plain `zfr_stream`.
+- **Names and other phrases to prefer:** `zfr_phrases` takes a list, and `zfr_prefer` gives it to a stream. The search then leans towards them where the sound allows it. Below is what it does.
 - **A search of your own:** `zfr_encode`, `zfr_decoder` and `zfr_joiner` run the parts of the model one at a time.
 - **Browser:** `web/zfr.js` picks the right `.wasm` file. Run it in a worker. On a page with `crossOriginIsolated` it uses up to 4 threads, and otherwise one. Tested in Chromium and node, and not yet in Safari.
 - **A GPU in the browser:** `web/gpu.js` runs the encoder of whole recordings of up to 40 seconds with WebGPU. `Gpu.load` compares it with the processor on ten seconds of sound, and gives nothing if it is slower or inexact there. Loading takes one to three seconds, in which the engine can already transcribe on the processor. Live streams stay there, since their chunks are too small to gain. Measured in node with Dawn on an Intel GPU, and in Chromium only with a GPU in software.
@@ -70,6 +71,20 @@ const gpu = await Gpu.load(engine) // undefined if it wouldn't help
 const whole = engine.stream()
 whole.push(samples); await whole.finish(gpu); console.log(whole.text); whole.end()
 ```
+
+## Phrases to prefer
+
+A path of the search gains for each letter of a phrase that it writes, and gives it back if it goes on to something else. Phrases are compared by letters, so there is no need to split them into the model's tokens, and names match after Hebrew's prefixes (ו, ל, ש and so on) without a copy for each. Paths in the middle of a phrase get places of their own in the beam, so that they don't push out others.
+
+Names in Hebrew podcasts and news, and other recordings of the same kind, with a beam of 4 and whole recordings. The lists have the 72 names of the recordings and others made up:
+
+| | 85 full names right | Word errors there | Word errors in 150 recordings without them |
+|---|---|---|---|
+| No list | 66 | 8.55 | 7.00 |
+| 402 names | 83 | 6.34 | 7.07 |
+| 5,000 names | 83 | 6.15 | 7.07 |
+
+On 175 dictations, a list of 5,000 made up names changed about 1% of the words, for the better as often as for the worse. It takes 5 ms and 2.5 MB to prepare, and adds some 4% to the time on a phone. Of two names on the list that sound the same, either may come out.
 
 ## Who speaks when
 
@@ -152,6 +167,7 @@ The public English models on the Core Ultra 5, one thread, 16.7 seconds of speec
 ## Tests
 
 ```sh
+./build.sh test    # the phrases
 # The features against torchaudio, and the encoder against ONNX Runtime
 RUSTC_BOOTSTRAP=1 rustc -Zcrate-attr='feature(portable_simd)' -O -C target-cpu=x86-64-v3 --edition 2024 -o build/dump tests/dump.rs
 build/dump model.zfr sound.f32 build/d && python tests/parity.py BUNDLE_FOLDER sound.f32 build/d

@@ -47,7 +47,12 @@ static int wrong, distinct;
 static void *run(void *detail) {
     zfr_handle *s = zfr_stream(engine, 4, 2, false);
     if (detail) zfr_detail(s, 6);
-    if (detail == &distinct) zfr_distinct(s);
+    if (detail == &distinct) {
+        zfr_distinct(s);
+        const zfr_phrases_t *p = zfr_phrases("AFTER\nEARLY NIGHTFALL\n", (float[]){1, 0.5, 1});
+        zfr_prefer(s, p);
+        zfr_phrases_end(p);
+    }
     size_t tail = zfr_tail(engine, false) * 16000;
     float *silence = calloc(tail, 4);
     zfr_push(engine, s, sound, count);

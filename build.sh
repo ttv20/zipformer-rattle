@@ -1,5 +1,5 @@
 #!/bin/bash
-# build.sh [rattle|x86|wasm|arm|android|windows|calibrate]...: builds src/ into build/, all but the last two by default.
+# build.sh [rattle|x86|wasm|arm|android|windows|calibrate|test]...: builds src/ into build/, all but the last three by default.
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p build
@@ -51,6 +51,8 @@ one() {
     android) rust libzfr.so aarch64-linux-android +neon,+dotprod,+fp16 src/lib.rs --crate-type cdylib \
           -C linker="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang" -C link-arg=-Wl,-z,max-page-size=16384 ;;
     calibrate) rust zfr-calibrate x86_64-unknown-linux-gnu +avx2,+fma,+bmi2,+avxvnni src/main.rs --cfg 'feature="calibrate"' ;;
+    test) rust zfr-test x86_64-unknown-linux-gnu +avx2,+fma,+bmi2 src/main.rs --test -C panic=unwind -A warnings
+          build/zfr-test ;;
     *) echo "unknown target $1" >&2; exit 1 ;;
     esac
 }

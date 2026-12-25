@@ -23,14 +23,23 @@ const char *zfr_text(const zfr_engine *, zfr_handle *); // lives until the strea
 void zfr_end(zfr_handle *);
 void zfr_unload(zfr_engine *);
 
+// Phrases to prefer, such as names of contacts: UTF-8 text with one on a line, spelled as the model writes. They match whole
+// words, after up to two of the letters that Hebrew puts before a name, so give those without them. `weights` has one
+// for each line, or is NULL for 1 each: 0.5 is gentler, for words that sound like common ones, and 0 leaves a line out. Streams
+// on any threads may share them. Without phrases the text is what it was.
+typedef struct zfr_phrases_t zfr_phrases_t;
+const zfr_phrases_t *zfr_phrases(const char *text, const float *weights);
+void zfr_prefer(zfr_handle *, const zfr_phrases_t *); // call before the first zfr_push
+void zfr_phrases_end(const zfr_phrases_t *);          // any time: streams that have them keep them
+
 // What the search saw besides the text. Tokens are numbers in the model's vocabulary. A step of the search is
 // a row of 40 ms, and an adaptive model takes a second step over some rows.
 typedef struct zfr_paths_t {
     size_t count;          // paths: those that the search ended with, best first, so that path 0 is the text,
-    size_t finals;         //     which are `finals`, and then those that left the beam on the way, in order of time.
+    size_t finals;         //     which are `finals` (up to 2 x beam with phrases), and then those that left the beam on the way, in order of time.
                            //     Each text comes once, from where its score was highest
     const uint32_t *start; // [count + 1] path i has the tokens start[i] to start[i + 1] of the arrays below
-    const float *score;    // [count] the log probability of the path,
+    const float *score;    // [count] the log probability of the path, without what phrases add, so that path 0 may not have the highest,
     const uint32_t *step;  // [count]     after this step, at which it left the beam (the last one for the final paths),
     const float *best;     // [count]     and that of the most probable path after the same step (of path 0 for the final paths)
     const uint32_t *token;

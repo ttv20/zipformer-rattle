@@ -4,6 +4,7 @@
 use crate::linear::{self, Linear};
 use crate::kern::{self, F, W, room};
 use crate::model::File;
+use crate::phrases::{Follow, Phrases};
 use crate::team::Team;
 use std::collections::HashMap;
 use std::simd::prelude::*;
@@ -11,6 +12,8 @@ use std::sync::Arc;
 
 /// The pairs of tokens whose outputs are kept, some 8 MB.
 const KNOWN: usize = 4096;
+/// With phrases, how many ways to go on are looked at for each path of the beam.
+const WIDE: usize = 8;
 
 pub struct Transducer {
     embedding: Vec<f32>,
@@ -53,7 +56,11 @@ pub(crate) struct Path {
     last: [i32; 2],
     length: usize,
     hash: u64,
+    /// The log probability, without what phrases add
     pub(crate) score: f32,
+    follow: Follow,
+    /// What the phrases add to the score, at the end of the text
+    gain: f32,
 }
 
 impl Path {
@@ -64,7 +71,7 @@ impl Path {
 
     /// What the paths are ranked by at the end.
     pub(crate) fn rank(&self) -> f32 {
-        self.score / self.length as f32
+        (self.score + self.gain) / self.length as f32
     }
 }
 
@@ -94,6 +101,7 @@ pub struct Search {
     /// Whether a step merges the best 2 x `beam` ways to go on, and then keeps `beam` texts. Otherwise it
     /// merges the best `beam`, as icefall does, which may leave fewer texts.
     pub(crate) distinct: bool,
+    pub(crate) phrases: Option<Arc<Phrases>>,
     pub(crate) nodes: Vec<Node>,
     pub(crate) paths: Vec<Path>,
     pub(crate) detail: Option<Detail>,
@@ -134,13 +142,27 @@ fn add(paths: &mut Vec<Path>, path: Path) {
     }
 }
 
+/// The best `n`, best first, and those to leave. What is in the middle of a phrase comes besides them, up to `n` more:
+/// most of it will turn out to be something else, and must not cost the beam its other paths meanwhile.
+fn prefer<T>(p: &Phrases, all: Vec<(f32, Follow, T)>, n: usize) -> (Vec<T>, Vec<T>) {
+    let mut all: Vec<(f32, f32, T)> = all.into_iter().map(|(score, f, x)| (score + p.gain(&f, true), score + p.gain(&f, false), x)).collect();
+    all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut more = all.split_off(n.min(all.len()));
+    let floor = all.last().map_or(f32::INFINITY, |last| last.0);
+    more.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let some = more.iter().take(n).take_while(|x| x.1 > floor).count();
+    let over = more.split_off(some);
+    let only = |x: Vec<(f32, f32, T)>| x.into_iter().map(|x| x.2);
+    (only(all).chain(only(more)).collect(), only(over).collect())
+}
+
 impl Search {
     /// The path that goes on from path `at` / `vocab` with token `at` % `vocab`.
-    fn extend(&mut self, score: f32, at: usize, vocab: usize, unknown: usize) -> Path {
+    fn extend(&mut self, score: f32, at: usize, vocab: usize, t: &Transducer) -> Path {
         let mut path = self.paths[at / vocab].clone();
         path.score = score;
         let token = at % vocab;
-        if token != 0 && token != unknown {
+        if token != 0 && token != t.unknown {
             let (step, sure) = match &self.detail {
                 Some(d) => {
                     let line = self.lines[at / vocab];
@@ -153,6 +175,10 @@ impl Search {
             path.last = [path.last[1], token as i32];
             path.length += 1;
             path.hash = (path.hash ^ token as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
+            if let Some(p) = &self.phrases {
+                p.follow(&mut path.follow, &t.tokens[token]);
+                path.gain = p.gain(&path.follow, true);
+            }
         }
         path
     }
@@ -197,8 +223,9 @@ impl Transducer {
         Search {
             beam,
             distinct: false,
+            phrases: None,
             nodes: Vec::new(),
-            paths: vec![Path { node: 0, last: [-1, 0], length: 2, hash: 0, score: 0.0 }],
+            paths: vec![Path { node: 0, last: [-1, 0], length: 2, hash: 0, score: 0.0, follow: Follow::default(), gain: 0.0 }],
             detail: None,
             known: HashMap::new(),
             outputs: Vec::new(),
@@ -314,7 +341,8 @@ impl Transducer {
         }
         let gap = s.detail.as_ref().map(|d| d.gap);
         // The best `keep` ways to go on, best last, and those of the rest that are above `low`.
-        let keep = if s.distinct { 2 * s.beam } else { s.beam };
+        let merge = if s.distinct { 2 * s.beam } else { s.beam };
+        let keep = if s.phrases.is_some() { WIDE * merge } else { merge };
         let mut best: Vec<(f32, usize)> = Vec::with_capacity(keep + 1);
         let mut rest: Vec<(f32, usize)> = Vec::new();
         let (mut floor, mut low) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
@@ -347,14 +375,32 @@ impl Transducer {
                 }
             }
         }
+        if let Some(p) = &s.phrases {
+            let ways = best.iter().map(|way| {
+                let (path, token) = (&s.paths[way.1 / vocab], way.1 % vocab);
+                let mut follow = path.follow;
+                if token != 0 && token != self.unknown {
+                    p.follow(&mut follow, &self.tokens[token]);
+                }
+                (way.0, follow, *way)
+            }).collect();
+            let (kept, over) = prefer(p, ways, merge);
+            best = kept;
+            best.reverse();
+            rest.extend(over);
+        }
         let mut paths: Vec<Path> = Vec::with_capacity(best.len());
         for (score, at) in best.iter().rev() {
-            add(&mut paths, s.extend(*score, *at, vocab, self.unknown));
+            add(&mut paths, s.extend(*score, *at, vocab, self));
         }
         let mut fell: Vec<Path> = Vec::new();
         if s.distinct {
-            paths.sort_by(|a, b| b.score.total_cmp(&a.score));
-            fell = paths.split_off(s.beam.min(paths.len()));
+            if let Some(p) = &s.phrases {
+                (paths, fell) = prefer(p, paths.into_iter().map(|path| (path.score, path.follow, path)).collect(), s.beam);
+            } else {
+                paths.sort_by(|a, b| b.score.total_cmp(&a.score));
+                fell = paths.split_off(s.beam.min(paths.len()));
+            }
         }
         if let Some(gap) = gap {
             let top = paths.iter().map(|p| p.score).fold(f32::NEG_INFINITY, f32::max);
@@ -362,7 +408,7 @@ impl Transducer {
             rest.sort_by(|a, b| b.0.total_cmp(&a.0));
             fell.retain(|p| p.score >= top - gap);
             for (score, at) in rest {
-                let path = s.extend(score, at, vocab, self.unknown);
+                let path = s.extend(score, at, vocab, self);
                 // Another way to a text that the beam still has isn't an alternative to it.
                 if !paths.iter().any(|p| p.key() == path.key()) {
                     add(&mut fell, path);
@@ -372,7 +418,7 @@ impl Transducer {
                 let step = d.steps.len() as u32 - 1;
                 for path in fell {
                     if d.fell.get(&path.key()).is_none_or(|old| old.path.score < path.score) {
-                        d.fell.insert(path.key(), Fell { path, step, best: top });
+                        d.fell.insert(path.key(), Fell { step, best: top.max(path.score), path });
                     }
                 }
             }
