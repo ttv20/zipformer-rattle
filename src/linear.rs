@@ -301,7 +301,37 @@ mod int8 {
     }
 
     pub unsafe fn kernel(rows: usize, a: *const Q, stride: usize, w: *const i8, pairs: usize, _care: u8, out: &mut Sums) {
+        #[cfg(target_arch = "aarch64")]
+        unsafe { if rows == 4 { some::<4>(a, stride, w, pairs, out) } else { some::<1>(a, stride, w, pairs, out) } }
+        #[cfg(not(target_arch = "aarch64"))]
         unsafe { if rows == 4 { four(a, stride, w, pairs, out) } else { one(a, w, pairs, out) } }
+    }
+
+    /// R rows by a panel, for ARM processors without `dotprod`: its multiplications by one lane add up at once.
+    #[inline(never)]
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn some<const R: usize>(a: *const Q, stride: usize, w: *const i8, pairs: usize, out: &mut Sums) {
+        use core::arch::aarch64::*;
+        unsafe {
+            let mut acc = [[vdupq_n_s32(0); 4]; R];
+            for g in 0..pairs {
+                let w = vld2q_s8(w.add(2 * PANEL * g));
+                let first = [vmovl_s8(vget_low_s8(w.0)), vmovl_high_s8(w.0)];
+                let second = [vmovl_s8(vget_low_s8(w.1)), vmovl_high_s8(w.1)];
+                for r in 0..R {
+                    let x = vreinterpret_s16_s32(vld1_dup_s32(a.add(r * stride + 2 * g).cast()));
+                    for h in 0..2 {
+                        let (low, high) = (acc[r][2 * h], acc[r][2 * h + 1]);
+                        acc[r][2 * h] = vmlal_lane_s16::<1>(vmlal_lane_s16::<0>(low, vget_low_s16(first[h]), x), vget_low_s16(second[h]), x);
+                        acc[r][2 * h + 1] = vmlal_high_lane_s16::<1>(vmlal_high_lane_s16::<0>(high, first[h], x), second[h], x);
+                    }
+                }
+            }
+            for r in 0..R {
+                out[2 * r] = core::mem::transmute([acc[r][0], acc[r][1]]);
+                out[2 * r + 1] = core::mem::transmute([acc[r][2], acc[r][3]]);
+            }
+        }
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -309,6 +339,7 @@ mod int8 {
         true
     }
 
+    #[cfg(not(target_arch = "aarch64"))]
     pub type H = Simd<i16, NR>;
 
     #[inline(always)]
@@ -323,24 +354,27 @@ mod int8 {
 
     /// The sums of the products of neighbors.
     #[inline(always)]
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_arch = "aarch64")))]
     fn madd(a: H, b: H) -> I {
         let m = a.cast::<i32>() * b.cast::<i32>();
         let (even, odd) = m.deinterleave(m);
         even.resize::<W>(0) + odd.resize::<W>(0)
     }
 
+    #[cfg(not(target_arch = "aarch64"))]
     #[inline(always)]
     unsafe fn weights(w: *const i8) -> H {
         unsafe { w.cast::<Simd<i8, NR>>().read_unaligned() }.cast::<i16>()
     }
 
+    #[cfg(not(target_arch = "aarch64"))]
     #[inline(always)]
     unsafe fn pair(a: *const i16) -> H {
         unsafe { core::mem::transmute::<I, H>(I::splat(a.cast::<i32>().read_unaligned())) }
     }
 
     /// Four rows by a panel.
+    #[cfg(not(target_arch = "aarch64"))]
     #[inline(never)]
     unsafe fn four(a: *const i16, stride: usize, w: *const i8, pairs: usize, out: &mut Sums) {
         let z = I::splat(0);
@@ -372,6 +406,7 @@ mod int8 {
     }
 
     /// One row by a panel.
+    #[cfg(not(target_arch = "aarch64"))]
     #[inline(never)]
     unsafe fn one(a: *const i16, w: *const i8, pairs: usize, out: &mut Sums) {
         let (mut a0, mut a1) = (I::splat(0), I::splat(0));

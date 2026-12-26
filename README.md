@@ -36,7 +36,7 @@ INT8 ONNX exports of icefall's Zipformer2 transducers with the "66M" layer sizes
 | Windows, x86-64, the same two | `./build.sh windows`, or `build.ps1` on Windows | `build/zfr-avx2.dll`, `build/zfr-vnni.dll` | rustc |
 | Browsers | `./build.sh wasm` | `build/zfr.wasm`, `build/zfr-relaxed.wasm`, and both with `-threads` | rustc |
 | Android, arm64 with `dotprod` and `fp16` | `./build.sh android` | `build/libzfr.so` | rustc |
-| Linux, arm64 with `dotprod` and `fp16` | `./build.sh arm` | `build/zfr-arm` | rustc |
+| Linux, arm64 with `dotprod` and `fp16` | `./build.sh arm` | `build/zfr-arm`, and `build/zfr-arm-neon`, which needs neither | rustc |
 
 - **rustc:** built with 1.100.1. `std::simd` is unstable, so the script sets `RUSTC_BOOTSTRAP=1`, and other versions may need changes. Add the targets that you want: `rustup target add wasm32-unknown-unknown wasm32-wasip1-threads aarch64-linux-android aarch64-unknown-linux-musl`.
 - **Windows:** the target is `x86_64-pc-windows-gnu`, and MSVC isn't needed. On Windows, `powershell -ExecutionPolicy Bypass -File build.ps1` links with the MinGW that rustup brings. From Linux, `./build.sh windows` needs the `mingw-w64` package. The DLLs need nothing but Windows 10 or later. A `.zfr` file is read into memory there, and not mapped.
