@@ -89,21 +89,20 @@ class Zfr:
 
     def search(self, audio, beam=4, gap=6.0, live=False, distinct=False, phrases=None):
         """Transcribes a whole recording, 16 kHz in [-1, 1]. The caller adds the silence that the model needs after it,
-        `zfr_tail`. `distinct`: `zfr_distinct`. `phrases`: from `phrases`. Close the result, which keeps the encoder's rows for `score`."""
+        `zfr_tail`. `distinct`: `zfr_distinct`. `phrases`: {a phrase to prefer: its weight, usually 1}. Close the result, which keeps the encoder's rows for `score`."""
         audio = np.ascontiguousarray(audio, np.float32)
         lib, stream = self.lib, self.lib.zfr_stream(self.engine, beam, self.threads, live)
         lib.zfr_detail(stream, gap)
         if distinct:
             lib.zfr_distinct(stream)
         if phrases:
-            lib.zfr_prefer(stream, phrases)
+            lines = '\n'.join(' '.join(p.replace('\0', '').split()) for p in phrases)
+            p = lib.zfr_phrases(lines.encode(), _ptr(np.array(list(phrases.values()), np.float32)))
+            lib.zfr_prefer(stream, p)
+            lib.zfr_phrases_end(p)
         lib.zfr_push(self.engine, stream, _ptr(audio), len(audio))
         lib.zfr_finish(self.engine, stream)
         return Result(lib, stream, lib.zfr_text(self.engine, stream).decode())
-
-    def phrases(self, weights):
-        """{phrase: its weight}, to prefer in `search`. `lib.zfr_phrases_end` takes it back."""
-        return self.lib.zfr_phrases('\n'.join(weights).encode(), _ptr(np.array(list(weights.values()), np.float32)))
 
     def score(self, result, start, end, before, texts):
         """log P(sound of steps start to end - 1 | text), for texts as lists of tokens after the two tokens `before`."""

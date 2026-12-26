@@ -43,13 +43,14 @@ static int parts(void) {
     free(decoder); free(logits); zfr_parts_end(p);
     return n && blank ? 0 : 10;
 }
-static int wrong, distinct;
+static int wrong, distinct, phrases;
 static void *run(void *detail) {
     zfr_handle *s = zfr_stream(engine, 4, 2, false);
     if (detail) zfr_detail(s, 6);
-    if (detail == &distinct) {
-        zfr_distinct(s);
-        const zfr_phrases_t *p = zfr_phrases("AFTER\nEARLY NIGHTFALL\n", (float[]){1, 0.5, 1});
+    if (detail == &distinct) zfr_distinct(s);
+    if (detail == &phrases) {
+        zfr_phrases_end(zfr_phrases("", malloc(0)));
+        const zfr_phrases_t *p = zfr_phrases("AFTER\nEARLY NIGHTFALL\n", (float[]){1, 0.5});
         zfr_prefer(s, p);
         zfr_phrases_end(p);
     }
@@ -76,6 +77,7 @@ int main(int c, char **a) {
     if (zfr_open("/nowhere", 1) || !(engine = zfr_open(a[1], 1))) return 6;
     void *z = run(&wrong);
     if (!wrong) free(run(&distinct)); // whose text may differ
+    if (!wrong) free(run(&phrases));  // also of these
     if (!wrong) wrong = parts();
     zfr_unload(engine);
     return strcmp(x, y) || strcmp(x, z) ? 5 : wrong;

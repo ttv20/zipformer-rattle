@@ -40,7 +40,7 @@ INT8 ONNX exports of icefall's Zipformer2 transducers with the "66M" layer sizes
 
 - **rustc:** built with 1.100.1. `std::simd` is unstable, so the script sets `RUSTC_BOOTSTRAP=1`, and other versions may need changes. Add the targets that you want: `rustup target add wasm32-unknown-unknown wasm32-wasip1-threads aarch64-linux-android aarch64-unknown-linux-musl`.
 - **Windows:** the target is `x86_64-pc-windows-gnu`, and MSVC isn't needed. On Windows, `powershell -ExecutionPolicy Bypass -File build.ps1` links with the MinGW that rustup brings. From Linux, `./build.sh windows` needs the `mingw-w64` package. The DLLs need nothing but Windows 10 or later. A `.zfr` file is read into memory there, and not mapped.
-- **Android:** set `ANDROID_NDK` to the NDK's folder (built with 27.1). The library is for processors with both features, which means most phones since 2018. An app can look for `HWCAP_ASIMDDP` and `HWCAP_ASIMDHP`, and have a second build with `+neon` alone for the rest.
+- **Android:** set `ANDROID_NDK` to the NDK's folder (built with 27.1). The library is for processors with both features, which means most phones since 2018. An app can look for `HWCAP_ASIMDDP` and `HWCAP_ASIMDHP`, and have a second build with `+neon` alone for the rest. That one is much slower: 0.9 seconds for 14 seconds of speech on the fast cores of a Snapdragon 888, where this one takes 0.2, and 4.3 on its slow ones.
 - **Rattle:** put the compiler at `.toolchain/rattle/rattle` and its standard library's sources (`rattle/library` in its repository) at `.toolchain/rattle/lib`. Built with commit `3237c1496`. The script runs it in a sandbox, so it also needs `bwrap`.
 
 ## Using it
@@ -84,7 +84,7 @@ Names in Hebrew podcasts and news, and other recordings of the same kind, with a
 | 402 names | 83 | 6.34 | 7.07 |
 | 5,000 names | 83 | 6.15 | 7.07 |
 
-On 175 dictations, a list of 5,000 made up names changed about 1% of the words, for the better as often as for the worse. It takes 5 ms and 2.5 MB to prepare, and adds some 4% to the time on a phone. Of two names on the list that sound the same, either may come out.
+On 175 dictations, a list of 5,000 made up names changed about 1% of the words, for the better as often as for the worse. It takes 5 ms and 2.5 MB to prepare, and adds 4 to 6% to the time on a phone. Of two names on the list that sound the same, either may come out.
 
 ## Who speaks when
 

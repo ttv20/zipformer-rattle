@@ -2,13 +2,16 @@
 //! gives it back if it then writes something else.
 //!
 //! They are compared by letters, not by tokens, so that it doesn't matter how the model splits them. A phrase
-//! matches whole words, and its first word may have up to two of the letters that Hebrew puts before a name.
+//! matches whole words, and its first word may have up to two of the letters that Hebrew puts before a name. A sign
+//! ends a word, also an apostrophe or a quote within it, unless the phrase goes on with the same sign.
 
 /// The gain for a letter of a phrase of weight 1, as a log probability.
 const GAIN: f32 = 0.7;
 const PREFIXES: &str = "ושלהבמכ";
 /// How many phrases a path may be in the middle of. More than two are rare.
 const MOST: usize = 4;
+/// With more, a phrase would come whatever the sound is.
+const HEAVIEST: f32 = 10.0;
 
 /// Where a letter leads. The nodes are by depth, and those that go on from node i are `first` of i to `first` of i + 1.
 struct Node {
@@ -31,25 +34,28 @@ pub(crate) struct Follow {
     count: usize,
     /// At the start of a word: how many more letters may come before a phrase. Below 0 elsewhere.
     prefix: i32,
+    /// Right after a space
+    space: bool,
     /// What whole phrases gained
     kept: f32,
 }
 
 impl Default for Follow {
     fn default() -> Follow {
-        Follow { at: [(0, 0.0); MOST], count: 0, prefix: 2, kept: 0.0 }
+        Follow { at: [(0, 0.0); MOST], count: 0, prefix: 2, space: true, kept: 0.0 }
     }
 }
 
-/// A letter as phrases have it, ' ' for what is between words, or none for what isn't written with them.
+/// A letter or a sign as phrases have it, ' ' for what is between words, or none for what isn't seen: Hebrew's points and
+/// the marks of a text's direction, which names of contacts often have.
 fn plain(c: char) -> Option<char> {
     match c {
-        '\u{2581}' | ' ' | '-' | '\u{5BE}' | '\u{2013}' => Some(' '),
+        '\u{2581}' | '-' | '\u{5BE}' | '\u{2013}' => Some(' '),
         '\u{5F3}' | '\u{2019}' => Some('\''),
         '\u{5F4}' | '\u{201D}' => Some('"'),
-        '\'' | '"' => Some(c),
-        _ if c.is_alphanumeric() => c.to_lowercase().next(),
-        _ => None,
+        '\u{591}'..='\u{5C7}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}' => None,
+        _ if c.is_whitespace() => Some(' '),
+        _ => c.to_lowercase().next(),
     }
 }
 
@@ -58,17 +64,10 @@ impl Phrases {
     pub fn new<'a>(phrases: impl Iterator<Item = (&'a str, f32)>) -> Phrases {
         let mut all: Vec<(Vec<char>, f32)> = Vec::new();
         for (text, weight) in phrases {
-            let mut letters: Vec<char> = Vec::new();
-            for c in text.chars().filter_map(plain) {
-                if c != ' ' || letters.last().is_some_and(|l| *l != ' ') {
-                    letters.push(c);
-                }
-            }
-            while letters.last() == Some(&' ') {
-                letters.pop();
-            }
+            let text: String = text.chars().filter_map(plain).collect();
+            let letters: Vec<char> = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().collect();
             if weight > 0.0 && letters.iter().any(|c| c.is_alphanumeric()) {
-                all.push((letters, weight * GAIN));
+                all.push((letters, weight.min(HEAVIEST) * GAIN));
             }
         }
         all.sort_by(|a, b| a.0.cmp(&b.0));
@@ -102,28 +101,28 @@ impl Phrases {
 
     /// Goes on with a token's text.
     pub(crate) fn follow(&self, f: &mut Follow, token: &str) {
-        for c in token.chars() {
-            let c = plain(c);
-            let quote = matches!(c, Some('\'' | '"'));
-            let letter = !quote && !matches!(c, Some(' ') | None);
-            if !letter {
+        for c in token.chars().filter_map(plain) {
+            if c == ' ' && f.space {
+                continue;
+            }
+            f.space = c == ' ';
+            if !c.is_alphanumeric() {
                 let more = self.whole(f);
                 f.kept += more;
                 f.at[..f.count].iter_mut().for_each(|(_, kept)| *kept += more);
             }
-            let (old, count, prefix) = (f.at, f.count, f.prefix);
+            let old = *f;
             f.count = 0;
-            let start = (prefix >= 0).then_some((0, 0.0));
-            for (node, kept) in old[..count].iter().copied().chain(start) {
-                if let (Some(node), true) = (c.and_then(|c| self.next(node, c)), f.count < MOST) {
+            for (node, kept) in old.at[..old.count].iter().copied().chain((old.prefix >= 0).then_some((0, 0.0))) {
+                if let (Some(node), true) = (self.next(node, c), f.count < MOST) {
                     f.at[f.count] = (node, kept);
                     f.count += 1;
                 }
             }
-            if c == Some(' ') {
+            if f.space {
                 f.prefix = 2;
-            } else if letter {
-                f.prefix = if prefix > 0 && c.is_some_and(|c| PREFIXES.contains(c)) { prefix - 1 } else { -1 };
+            } else if c.is_alphanumeric() {
+                f.prefix = if old.prefix > 0 && PREFIXES.contains(c) { old.prefix - 1 } else { -1 };
             }
         }
     }
@@ -172,9 +171,17 @@ mod tests {
         assert_eq!(gain(&names, &["▁כ", "דנה"]), (3.0, 0.0));
         assert_eq!(gain(&names, &["▁א", "שמעון"]), (0.0, 0.0));
         assert_eq!(gain(&names, &["▁כשל", "שמעון"]), (0.0, 0.0));
-        // Signs
+        // Signs, of which one that the phrase hasn't ends the word
         assert_eq!(gain(&names, &["▁\"", "בן", "-", "דוד", "\""]), (6.0, 6.0));
         assert_eq!(gain(&names, &["▁ג", "׳", "ורג", "'"]), (6.0, 6.0));
+        assert_eq!(gain(&names, &["▁שמעון", "'", "▁"]), (5.0, 5.0));
+        let names = [("AT&T", 1.0), ("St. John", 1.0), ("א.ב. כהן", 1.0), ("\u{200F}רות - \tגל\r", 1.0)];
+        assert_eq!(gain(&names, &["▁at", "&", "T"]), (4.0, 4.0));
+        assert_eq!(gain(&names, &["▁ATT"]), (0.0, 0.0));
+        assert_eq!(gain(&names, &["▁St", ".", "▁John"]), (8.0, 8.0));
+        assert_eq!(gain(&names, &["▁א", ".", "ב", ".", "▁כהן"]), (8.0, 8.0));
+        assert_eq!(gain(&names, &["▁רות", "▁-", "▁גל"]), (6.0, 6.0));
+        assert_eq!(gain(&names, &["▁רות", "-", "גל"]), (6.0, 6.0));
     }
 
     #[test]
@@ -186,5 +193,8 @@ mod tests {
         assert_eq!(gain(&names, &["▁דנה", "▁פרנק", "▁"]), (8.0, 8.0));
         assert_eq!(gain(&names, &["▁אבי"]), (0.0, 0.0));
         assert_eq!(gain(&[], &["▁אבי"]), (0.0, 0.0));
+        assert_eq!(gain(&[("אבי", f32::NAN), ("דן", -1.0), ("גד", f32::INFINITY)], &["▁אבי", "▁דן", "▁גד"]), (20.0, 20.0));
+        // Of two that overlap, the first counts.
+        assert_eq!(gain(&[("רות גל", 1.0), ("גל כהן", 1.0)], &["▁רות", "▁גל", "▁כהן"]), (6.0, 6.0));
     }
 }

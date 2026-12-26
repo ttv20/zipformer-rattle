@@ -23,10 +23,11 @@ const char *zfr_text(const zfr_engine *, zfr_handle *); // lives until the strea
 void zfr_end(zfr_handle *);
 void zfr_unload(zfr_engine *);
 
-// Phrases to prefer, such as names of contacts: UTF-8 text with one on a line, spelled as the model writes. They match whole
-// words, after up to two of the letters that Hebrew puts before a name, so give those without them. `weights` has one
-// for each line, or is NULL for 1 each: 0.5 is gentler, for words that sound like common ones, and 0 leaves a line out. Streams
-// on any threads may share them. Without phrases the text is what it was.
+// Phrases to prefer, such as names of contacts: UTF-8 text with one on a line, spelled as the model writes, also its signs,
+// but for the case of letters, hyphens and Hebrew's points. They match whole words, after up to two of the letters that
+// Hebrew puts before a name, so give those without them. A sign ends a word, also an apostrophe. `weights` has one for each
+// line, or is NULL for 1 each: 0.5 is gentler, for words that sound like common ones, 0 leaves a line out, and more than 10
+// counts as 10. Streams on any threads may share them. Without phrases the text is what it was.
 typedef struct zfr_phrases_t zfr_phrases_t;
 const zfr_phrases_t *zfr_phrases(const char *text, const float *weights);
 void zfr_prefer(zfr_handle *, const zfr_phrases_t *); // call before the first zfr_push
@@ -50,7 +51,7 @@ typedef struct zfr_paths_t {
 } zfr_paths_t;
 void zfr_detail(zfr_handle *, float gap); // call before the first zfr_push; notes paths that leave the beam within `gap` of the best
 // Call before the first zfr_push, with zfr_detail or without. Each step then merges the best 2 x beam ways to go on, and
-// keeps `beam` different texts: more alternatives for zfr_paths. The text may differ from that of a plain zfr_stream.
+// keeps `beam` different texts (up to 2 x beam with phrases): more alternatives for zfr_paths. The text may differ from that of a plain zfr_stream.
 void zfr_distinct(zfr_handle *);
 const zfr_paths_t *zfr_paths(zfr_handle *); // lives until the next zfr_paths or zfr_end; needs zfr_detail
 // log P(sound of the steps from..to-1 | text) for each of n texts, over all the ways to place the tokens, at most

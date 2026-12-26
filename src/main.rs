@@ -66,7 +66,7 @@ fn run() -> Result<(), String> {
         return model::unpacked(&args[1], args.get(3).map(|a| a.as_str()), &args[2]);
     }
     let (mut beam, mut threads, mut tail, mut repeat, mut live, mut times) = (4usize, 1usize, None, 1usize, false, false);
-    let mut prefer: Option<Arc<phrases::Phrases>> = None;
+    let mut phrases: Option<Arc<phrases::Phrases>> = None;
     let mut files: Vec<String> = Vec::new();
     let mut rest = args.into_iter();
     while let Some(a) = rest.next() {
@@ -78,7 +78,7 @@ fn run() -> Result<(), String> {
             "--live" => live = true,
             "--phrases" => {
                 let text = std::fs::read_to_string(rest.next().unwrap_or_default()).map_err(|e| format!("--phrases: {}", e))?;
-                prefer = Some(Arc::new(phrases::Phrases::new(text.lines().map(|line| (line, 1.0)))));
+                phrases = Some(Arc::new(phrases::Phrases::new(text.lines().map(|line| (line, 1.0)))));
             }
             "--times" => times = true,
             _ => files.push(a),
@@ -96,7 +96,7 @@ fn run() -> Result<(), String> {
         let (mut first, mut best) = (0f64, f64::MAX);
         let open = || {
             let mut stream = engine.stream(beam, threads, live);
-            stream.search.phrases = prefer.clone();
+            stream.search.phrases = phrases.clone();
             stream
         };
         let mut stream = open();

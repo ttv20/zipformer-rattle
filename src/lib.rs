@@ -134,7 +134,7 @@ pub unsafe extern "C" fn zfr_tail(engine: *const Engine, live: bool) -> f32 {
 pub unsafe extern "C" fn zfr_phrases(text: *const std::ffi::c_char, weights: *const f32) -> *const Phrases {
     let text = unsafe { std::ffi::CStr::from_ptr(text) }.to_string_lossy();
     let weight = |i| if weights.is_null() { 1.0 } else { unsafe { *weights.add(i) } };
-    Arc::into_raw(Arc::new(Phrases::new(text.split('\n').enumerate().map(|(i, line)| (line, weight(i))))))
+    Arc::into_raw(Arc::new(Phrases::new(text.lines().enumerate().map(|(i, line)| (line, weight(i))))))
 }
 
 /// # Safety

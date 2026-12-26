@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 /// The pairs of tokens whose outputs are kept, some 8 MB.
 const KNOWN: usize = 4096;
-/// With phrases, how many ways to go on are looked at for each path of the beam.
+/// With phrases, how many times as many ways to go on are looked at, before the best of them are chosen.
 const WIDE: usize = 8;
 
 pub struct Transducer {
@@ -69,9 +69,11 @@ impl Path {
         (self.hash, self.length)
     }
 
-    /// What the paths are ranked by at the end.
+    /// What the paths are ranked by at the end. The length only makes up for a sum that is below 0, as it always is
+    /// without phrases.
     pub(crate) fn rank(&self) -> f32 {
-        (self.score + self.gain) / self.length as f32
+        let sum = self.score + self.gain;
+        sum.max(sum / self.length as f32)
     }
 }
 
@@ -144,7 +146,7 @@ fn add(paths: &mut Vec<Path>, path: Path) {
 
 /// The best `n`, best first, and those to leave. What is in the middle of a phrase comes besides them, up to `n` more:
 /// most of it will turn out to be something else, and must not cost the beam its other paths meanwhile.
-fn prefer<T>(p: &Phrases, all: Vec<(f32, Follow, T)>, n: usize) -> (Vec<T>, Vec<T>) {
+fn choose<T>(p: &Phrases, all: Vec<(f32, Follow, T)>, n: usize) -> (Vec<T>, Vec<T>) {
     let mut all: Vec<(f32, f32, T)> = all.into_iter().map(|(score, f, x)| (score + p.gain(&f, true), score + p.gain(&f, false), x)).collect();
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
     let mut more = all.split_off(n.min(all.len()));
@@ -156,13 +158,30 @@ fn prefer<T>(p: &Phrases, all: Vec<(f32, Follow, T)>, n: usize) -> (Vec<T>, Vec<
     (only(all).chain(only(more)).collect(), only(over).collect())
 }
 
+#[cfg(test)]
+#[test]
+fn chooses() {
+    let p = Phrases::new([("דנה פרנק", 1.0)].into_iter());
+    let after = |text: &str| { let mut f = Follow::default(); p.follow(&mut f, text); f };
+    // The two best stay, and the start of a name comes besides them, if it would be among them.
+    let all = |name: f32| vec![(-1.0, after("א"), 'a'), (name, after("דנה"), 'n'), (-3.0, after("ב"), 'b'), (-3.5, after("ג"), 'c')];
+    assert_eq!(choose(&p, all(-4.0), 2), (vec!['a', 'b', 'n'], vec!['c']));
+    assert_eq!(choose(&p, all(-9.0), 2).0, vec!['a', 'b']);
+    // A whole name counts as such.
+    assert_eq!(choose(&p, vec![(-1.0, after("א"), 'a'), (-5.0, after("דנה פרנק"), 'n')], 1), (vec!['n'], vec!['a']));
+}
+
 impl Search {
     /// The path that goes on from path `at` / `vocab` with token `at` % `vocab`.
     fn extend(&mut self, score: f32, at: usize, vocab: usize, t: &Transducer) -> Path {
         let mut path = self.paths[at / vocab].clone();
         path.score = score;
         let token = at % vocab;
-        if token != 0 && token != t.unknown {
+        if let Some(p) = &self.phrases {
+            path.follow = t.follow(p, &path, token);
+            path.gain = p.gain(&path.follow, true);
+        }
+        if t.writes(token) {
             let (step, sure) = match &self.detail {
                 Some(d) => {
                     let line = self.lines[at / vocab];
@@ -175,10 +194,6 @@ impl Search {
             path.last = [path.last[1], token as i32];
             path.length += 1;
             path.hash = (path.hash ^ token as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
-            if let Some(p) = &self.phrases {
-                p.follow(&mut path.follow, &t.tokens[token]);
-                path.gain = p.gain(&path.follow, true);
-            }
         }
         path
     }
@@ -236,6 +251,19 @@ impl Transducer {
             q: Vec::new(),
             team,
         }
+    }
+
+    fn writes(&self, token: usize) -> bool {
+        token != 0 && token != self.unknown
+    }
+
+    /// What a path has of the phrases after one more token.
+    fn follow(&self, p: &Phrases, path: &Path, token: usize) -> Follow {
+        let mut follow = path.follow;
+        if self.writes(token) {
+            p.follow(&mut follow, &self.tokens[token]);
+        }
+        follow
     }
 
     /// Appends the decoder's output for two tokens, where a token below 0 stands for none.
@@ -340,11 +368,13 @@ impl Transducer {
             d.any.extend(logits.chunks_exact(vocab).map(|line| log_sum(&line[1..])));
         }
         let gap = s.detail.as_ref().map(|d| d.gap);
-        // The best `keep` ways to go on, best last, and those of the rest that are above `low`.
+        // The best `keep` ways to go on, best last, and those of the rest that are above `low`. Until they are chosen, their
+        // scores have what whole phrases added.
         let merge = if s.distinct { 2 * s.beam } else { s.beam };
         let keep = if s.phrases.is_some() { WIDE * merge } else { merge };
         let mut best: Vec<(f32, usize)> = Vec::with_capacity(keep + 1);
         let mut rest: Vec<(f32, usize)> = Vec::new();
+        let most = s.paths.iter().map(|p| p.gain).fold(0.0, f32::max);
         let (mut floor, mut low) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
         let all: Vec<(f32, f32)> = logits.chunks_exact(vocab).map(|line| {
             let top = kern::max(line);
@@ -352,7 +382,7 @@ impl Transducer {
         }).collect();
         for (p, line) in s.lines.iter().enumerate() {
             let (line, (top, sum)) = (&logits[line * vocab..][..vocab], all[*line]);
-            let shift = s.paths[p].score - top - sum;
+            let shift = s.paths[p].score + s.paths[p].gain - top - sum;
             for (c, chunk) in line.chunks(W).enumerate() {
                 // Most lanes are far below what the beam keeps already.
                 if chunk.len() == W && !F::from_slice(chunk).simd_gt(F::splat(low - shift)).any() {
@@ -367,7 +397,7 @@ impl Transducer {
                         if best.len() == keep {
                             floor = best[0].0;
                         }
-                        low = gap.map_or(floor, |g| floor.min(best[best.len() - 1].0 - g));
+                        low = gap.map_or(floor, |g| floor.min(best[best.len() - 1].0 - most - g));
                         rest.extend(out.filter(|o| o.0 > low));
                     } else if way.0 > low {
                         rest.push(way);
@@ -376,16 +406,10 @@ impl Transducer {
             }
         }
         if let Some(p) = &s.phrases {
-            let ways = best.iter().map(|way| {
-                let (path, token) = (&s.paths[way.1 / vocab], way.1 % vocab);
-                let mut follow = path.follow;
-                if token != 0 && token != self.unknown {
-                    p.follow(&mut follow, &self.tokens[token]);
-                }
-                (way.0, follow, *way)
-            }).collect();
-            let (kept, over) = prefer(p, ways, merge);
-            best = kept;
+            best.iter_mut().chain(&mut rest).for_each(|way| way.0 -= s.paths[way.1 / vocab].gain);
+            let ways = best.iter().map(|way| (way.0, self.follow(p, &s.paths[way.1 / vocab], way.1 % vocab), *way)).collect();
+            let (chosen, over) = choose(p, ways, merge);
+            best = chosen;
             best.reverse();
             rest.extend(over);
         }
@@ -396,14 +420,15 @@ impl Transducer {
         let mut fell: Vec<Path> = Vec::new();
         if s.distinct {
             if let Some(p) = &s.phrases {
-                (paths, fell) = prefer(p, paths.into_iter().map(|path| (path.score, path.follow, path)).collect(), s.beam);
+                (paths, fell) = choose(p, paths.into_iter().map(|path| (path.score, path.follow, path)).collect(), s.beam);
             } else {
                 paths.sort_by(|a, b| b.score.total_cmp(&a.score));
                 fell = paths.split_off(s.beam.min(paths.len()));
             }
         }
         if let Some(gap) = gap {
-            let top = paths.iter().map(|p| p.score).fold(f32::NEG_INFINITY, f32::max);
+            // With phrases, one that left may be the most probable.
+            let top = paths.iter().chain(&fell).map(|p| p.score).chain(rest.iter().map(|r| r.0)).fold(f32::NEG_INFINITY, f32::max);
             rest.retain(|r| r.0 >= top - gap);
             rest.sort_by(|a, b| b.0.total_cmp(&a.0));
             fell.retain(|p| p.score >= top - gap);
@@ -418,7 +443,7 @@ impl Transducer {
                 let step = d.steps.len() as u32 - 1;
                 for path in fell {
                     if d.fell.get(&path.key()).is_none_or(|old| old.path.score < path.score) {
-                        d.fell.insert(path.key(), Fell { step, best: top.max(path.score), path });
+                        d.fell.insert(path.key(), Fell { step, best: top, path });
                     }
                 }
             }
