@@ -8,7 +8,7 @@ use crate::fbank::BANDS;
 use crate::kern::{self, F, Fuse, Lanes, NARROW, NR, Number, Real, V, W, gemm, pack_rows, room};
 use crate::model::File;
 use crate::team::{Shared, Team};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const KEY: usize = 32; // of a query and a key, for each head
 const POS: usize = 4; // of a position's query, for each head
@@ -17,6 +17,7 @@ const PE: usize = 48; // of a position's encoding
 const FRAMES: usize = 48; // in a block of the feed forward modules
 const STRIP: usize = 48 / size_of::<Real>(); // frames whose attention weights are made at once
 const TABLE: usize = 1 << 24; // numbers of attention weights to keep, those of some 40 seconds
+const SHORT: usize = 2048; // frames of features, some 20 seconds, whose buffers wait for the next run
 
 /// The buffers that every layer uses again.
 #[derive(Default)]
@@ -714,6 +715,8 @@ pub struct Encoder {
     stacks: Vec<Stack>,
     down: Vec<Real>,
     pub modes: Vec<Mode>,
+    /// Those of runs that ended. The system takes longer to give new memory than to let it be used again.
+    spare: Mutex<Vec<Buffers>>,
 }
 
 /// The frames that a chunk reads past those that it moves on by.
@@ -734,15 +737,22 @@ impl Mode {
     }
 }
 
-/// What a stream keeps between its chunks, with the buffers.
+/// The buffers of one run.
+#[derive(Default)]
+struct Buffers {
+    work: Work,
+    x: Vec<Real>,
+    small: Vec<Real>,
+    all: Vec<Real>,
+}
+
+/// What a stream keeps between its chunks.
 #[derive(Default)]
 pub struct State {
     embed: Past,
     /// For each stack, those of its layers.
     layers: Vec<Vec<LayerPast>>,
-    work: Work,
-    x: Vec<Real>,
-    small: Vec<Real>,
+    team: Arc<Team>,
     /// The encodings of distances, from -(`before` - 1).
     places: Vec<Real>,
     before: usize,
@@ -769,8 +779,7 @@ fn shrink(x: &[Real], t: usize, full: usize, dim: usize, weights: &[Real], out: 
 
 impl State {
     pub fn new(team: Arc<Team>) -> State {
-        let desks = (0..team.threads).map(|_| Desk::default()).collect();
-        State { work: Work { team, desks, ..Work::default() }, ..State::default() }
+        State { team, ..State::default() }
     }
 }
 
@@ -794,16 +803,30 @@ impl Encoder {
             stacks,
             down: f.reals(&format!("down.{}", n)),
             modes: ["", "live."].iter().filter(|m| f.find(&format!("{}config", m)).is_some()).map(|m| Mode::new(f, m)).collect(),
+            spare: Mutex::default(),
         }
     }
 
     /// Encodes `t` frames of 80 features each, a chunk or a whole recording. Gives a row for each 40 ms.
     pub fn run(&self, features: &[f32], t: usize, mode: &Mode, state: &mut State) -> Vec<f32> {
-        let streams = mode.chunk > 0;
-        let State { embed, layers, work, x, small, places, before } = state;
         if t < 9 {
             return Vec::new();
         }
+        let short = t <= SHORT;
+        let mut buffers = if short { self.spare.lock().unwrap().pop() } else { None }.unwrap_or_default();
+        let out = self.run_in(&mut buffers, features, t, mode, state);
+        if short {
+            self.spare.lock().unwrap().push(buffers);
+        }
+        out
+    }
+
+    fn run_in(&self, buffers: &mut Buffers, features: &[f32], t: usize, mode: &Mode, state: &mut State) -> Vec<f32> {
+        let streams = mode.chunk > 0;
+        let State { embed, layers, team, places, before } = state;
+        let Buffers { work, x, small, all } = buffers;
+        work.team = team.clone();
+        work.desks.resize_with(team.threads, Desk::default);
         small.clear();
         small.extend(features.iter().map(|v| Real::of(*v)));
         let t = self.embed.run(small, t, embed, streams, work, x);
@@ -813,7 +836,7 @@ impl Encoder {
         // A row has a place for each channel of the widest stack, and a stack changes only its own. So at the end
         // each channel is from the last stack that has it.
         let (full, mut dim) = (mode.out.k, self.embed.out.n);
-        let mut all = vec![Real::default(); t * full];
+        let all = room(all, t * full);
         for (to, from) in all.chunks_exact_mut(full).zip(x.chunks_exact(dim)) {
             to[..dim].copy_from_slice(from);
         }
@@ -823,7 +846,7 @@ impl Encoder {
                 all.chunks_exact_mut(full).for_each(|row| row[had..dim].fill(0.0));
             }
             let left = mode.left / stack.factor;
-            let n = shrink(&all, t, full, dim, &stack.down, small, &work.team);
+            let n = shrink(all, t, full, dim, &stack.down, small, &work.team);
             let y = &mut small[..n * dim];
             let known = pasts[0].key.0.len() / (stack.layers[0].heads * KEY);
             let sources = known.min(left) + n;
@@ -837,7 +860,7 @@ impl Encoder {
             for (layer, past) in stack.layers.iter().zip(pasts) {
                 layer.run(y, n, table, left, past, work);
             }
-            let (all, y) = (Shared::new(&mut all), &*y);
+            let (all, y) = (Shared::new(&mut *all), &*y);
             each_row(&work.team, t, |i| {
                 // SAFETY: each row has one task.
                 let (to, from) = (unsafe { all.part(i * full, dim) }, &y[i / stack.factor * dim..][..dim]);
@@ -850,7 +873,7 @@ impl Encoder {
                 }
             });
         }
-        let t = shrink(&all, t, full, full, &self.down, small, &work.team);
+        let t = shrink(all, t, full, full, &self.down, small, &work.team);
         let mut out = vec![0f32; t * mode.out.n];
         mode.out.run(small, t, &mut out, &mut work.q, &work.team);
         out

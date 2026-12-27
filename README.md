@@ -161,7 +161,7 @@ The public English models on the Core Ultra 5, one thread, 16.7 seconds of speec
 - Loading is with the file already in the system's cache: a `.zfr` file, but a `.zfp` file for WebAssembly.
 - On the phone, a `.zfp` file opens in about 0.23 seconds on one thread, or unpacks once in 0.13 to 0.18 seconds, and over another model in 0.26.
 - The computer was not idle, so its numbers are less steady. They are of the version before this one, except for the phone's. Side by side on a busier day, whole recordings with a `.zfp` file's model went from 286 to 217 ms with AVX2 alone, from 174 to 153 with AVX-VNNI and from 284 to 271 with Rattle, on one thread, and from 208 to 129, 127 to 92 and 192 to 166 on four.
-- Memory while transcribing on the phone, whole recording / live: 28 / 15 MB, and 70 MB of the model file's pages that the system may drop.
+- Memory while transcribing on the phone, whole recording / live: 28 / 15 MB, and 70 MB of the model file's pages that the system may drop. An engine keeps the buffers of recordings of up to 20 seconds for the next one, which takes 3 to 8% off its time: 32 MB on the computer, after 17 seconds of sound.
 - Whole recordings take more memory and time as they get longer, as every frame attends to all others: 2 minutes took 0.3 GB and 1.2 seconds on the computer with 4 threads, 4 minutes 0.5 GB and 7 seconds, and 10 minutes 1 GB and 35 seconds. Cut long ones at silences.
 
 ## Tests
