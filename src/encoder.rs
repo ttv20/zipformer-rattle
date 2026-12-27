@@ -813,7 +813,7 @@ impl Encoder {
             return Vec::new();
         }
         let short = t <= SHORT;
-        let mut buffers = if short { self.spare.lock().unwrap().pop() } else { None }.unwrap_or_default();
+        let mut buffers = self.spare.lock().unwrap().pop().unwrap_or_default();
         let out = self.run_in(&mut buffers, features, t, mode, state);
         if short {
             self.spare.lock().unwrap().push(buffers);
