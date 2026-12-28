@@ -136,7 +136,7 @@ class Stream {
     return gpu && !this.live ? gpu.encode(...this.features()).then(rows => this.give('zfr_search', rows), here) : here()
   }
 
-  /** The features of a whole recording, and how many frames they are. */
+  /** The features that are left of a whole recording, and how many frames they are. */
   features() {
     const { x } = this, n = x.zfr_alloc(4), at = x.zfr_features(this.engine, this.at, n), frames = new Uint32Array(this.memory.buffer, n, 1)[0]
     x.zfr_free(n, 4)

@@ -60,7 +60,7 @@ const zfr_paths_t *zfr_paths(zfr_handle *); // lives until the next zfr_paths or
 void zfr_score(const zfr_engine *, zfr_handle *, size_t from, size_t to, int32_t a, int32_t b,
                const int32_t *tokens, const size_t *counts, size_t n, float *out);
 
-// The parts one at a time, for a search of one's own over a whole recording.
+// The parts one at a time, for a search of one's own over a whole recording. `zfr_encode` doesn't cut long ones, as streams do.
 typedef struct zfr_parts_t zfr_parts_t; // buffers and threads, for one caller at a time
 zfr_parts_t *zfr_parts(size_t threads);
 void zfr_dims(const zfr_engine *, size_t *k, size_t *vocab);

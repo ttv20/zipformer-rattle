@@ -724,7 +724,7 @@ pub const AHEAD: usize = 13;
 
 /// A way to run the same weights: over a whole recording, or over a stream. Only these differ.
 pub struct Mode {
-    out: Linear,
+    pub out: Linear,
     /// The frames of features that a chunk takes and moves on by, or 0 for a whole recording.
     pub chunk: usize,
     left: usize,

@@ -1,4 +1,4 @@
-// The encoder on a GPU, by WebGPU, for whole recordings of up to 40 seconds. The features and the search stay in WebAssembly.
+// The encoder on a GPU, by WebGPU, for the last 20 seconds of whole recordings. The features and the search stay in WebAssembly.
 //
 //   const gpu = await Gpu.load(engine)   // undefined if there is none, or if it is slower than the processor or inexact
 //   const stream = engine.stream(6); stream.push(samples); await stream.finish(gpu); stream.text; stream.end()

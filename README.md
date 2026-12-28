@@ -25,7 +25,7 @@ build/zfr-x86 build/en.zfr --live sherpa-onnx-streaming-zipformer-en-2023-06-26/
 
 ## Which models run
 
-INT8 ONNX exports of icefall's Zipformer2 transducers with the "66M" layer sizes, 80 mel bands and a stateless decoder with a context of 2 tokens, both offline and streaming. Tested with the two public English models above and with Hebrew models of the same shape. Other sizes are untested. CTC heads, the first Zipformer and models in float are not supported.
+INT8 ONNX exports of icefall's Zipformer2 transducers with 80 mel bands and a stateless decoder with a context of 2 tokens, both offline and streaming. Tested with the two public English models above and with Hebrew models of the same shape. The public `small` and `large` models of the same date gave the text of sherpa-onnx too, on the computer and for whole recordings. CTC heads, the first Zipformer and models in float are not supported.
 
 ## Building
 
@@ -52,7 +52,7 @@ INT8 ONNX exports of icefall's Zipformer2 transducers with the "66M" layer sizes
 - **Names and other phrases to prefer:** `zfr_phrases` takes a list, and `zfr_prefer` gives it to a stream. The search then leans towards them where the sound allows it. Below is what it does.
 - **A search of your own:** `zfr_encode`, `zfr_decoder` and `zfr_joiner` run the parts of the model one at a time.
 - **Browser:** `web/zfr.js` picks the right `.wasm` file. Run it in a worker. On a page with `crossOriginIsolated` it uses up to 4 threads, and otherwise one. Tested in Chromium and node, and not yet in Safari.
-- **A GPU in the browser:** `web/gpu.js` runs the encoder of whole recordings of up to 40 seconds with WebGPU. `Gpu.load` compares it with the processor on ten seconds of sound, and gives nothing if it is slower or inexact there. Loading takes one to three seconds, in which the engine can already transcribe on the processor. Live streams stay there, since their chunks are too small to gain. Measured in node with Dawn on an Intel GPU, and in Chromium only with a GPU in software.
+- **A GPU in the browser:** `web/gpu.js` runs the encoder of whole recordings with WebGPU, but only of their last 20 seconds: what is before those the processor encodes while the sound arrives. `Gpu.load` compares it with the processor on ten seconds of sound, and gives nothing if it is slower or inexact there. Loading takes one to three seconds, in which the engine can already transcribe on the processor. Live streams stay there, since their chunks are too small to gain. Measured in node with Dawn on an Intel GPU, and in Chromium only with a GPU in software.
 - **Threads for one stream:** `--threads N`, or `threads` of `zfr_stream`. The text is the same with any number.
 
 ```python
@@ -162,7 +162,7 @@ The public English models on the Core Ultra 5, one thread, 16.7 seconds of speec
 - On the phone, a `.zfp` file opens in about 0.23 seconds on one thread, or unpacks once in 0.13 to 0.18 seconds, and over another model in 0.26.
 - The computer was not idle, so its numbers are less steady. They are of the version before this one, except for the phone's. Side by side on a busier day, whole recordings with a `.zfp` file's model went from 286 to 217 ms with AVX2 alone, from 174 to 153 with AVX-VNNI and from 284 to 271 with Rattle, on one thread, and from 208 to 129, 127 to 92 and 192 to 166 on four.
 - Memory while transcribing on the phone, whole recording / live: 28 / 15 MB, and 70 MB of the model file's pages that the system may drop. An engine keeps the buffers of recordings of up to 20 seconds for the next one, which takes 3 to 8% off its time on the computer and 1 to 4% on the phone. After 17 seconds of sound they are 32 MB on the computer, and after 20 seconds 21 MB on the phone, or 42 MB in the build for old ones.
-- Whole recordings take more memory and time as they get longer, as every frame attends to all others: 2 minutes took 0.3 GB and 1.2 seconds on the computer with 4 threads, 4 minutes 0.5 GB and 7 seconds, and 10 minutes 1 GB and 35 seconds. Cut long ones at silences.
+- Whole recordings of more than 20 seconds are cut by the engine, at the quietest place of the last 8 seconds that it can choose from. Both sides of a cut are encoded with 2 seconds of the other, and one search goes on over the joined rows, so no text has to be merged. Six podcasts of 25 minutes had 8.9% word errors, as many as when they were cut at silences beforehand, 9.0% when cut every 28 seconds wherever that was, and 11.6% like that without the 2 seconds. The parts are encoded while the sound arrives, so little is left for `zfr_finish`: 0.2 to 0.3 seconds on one thread of the computer, for any length. Ten minutes took 55 MB besides the model, and no longer 0.9 GB, and some 10 seconds instead of 70. Where the speakers changed every ten seconds, whole sentences may still be lost.
 
 ## Tests
 

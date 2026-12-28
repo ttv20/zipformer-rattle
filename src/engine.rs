@@ -8,6 +8,12 @@ use crate::search::{Search, Transducer};
 use crate::team::Team;
 use std::sync::Arc;
 
+/// Frames of features, 20 seconds: the most of a whole recording that the encoder takes at once. Longer parts took more
+/// time and memory, and lost more sentences where the speakers changed.
+const LONG: usize = 2000;
+/// Frames on each side of a cut that both parts read, so that neither ends in the middle of what it hears.
+const LAP: usize = 200;
+
 pub struct Engine {
     pub(crate) encoder: Encoder,
     pub(crate) transducer: Transducer,
@@ -23,11 +29,21 @@ pub struct Stream {
     /// The features that no chunk has moved past, and how many frames there have been in all.
     features: Vec<f32>,
     frames: usize,
+    /// How many of the rows that those features give are already searched.
+    known: usize,
     /// Which of the encoder's modes.
     mode: usize,
     state: State,
     pub(crate) search: Search,
     team: Arc<Team>,
+}
+
+/// Where to cut a recording that goes on after these `LONG` frames, as a row of the encoder: at the quietest 0.3 seconds
+/// of the last eight before `LAP`.
+fn quiet(x: &[f32]) -> usize {
+    let last = (LONG - LAP - 7) / 4;
+    let loud = |row: usize| x[(row * 4 - 15) * BANDS..][..30 * BANDS].iter().sum::<f32>();
+    (last - 200..=last).rev().map(|row| (loud(row), row)).reduce(|a, b| if b.0 < a.0 { b } else { a }).unwrap().1
 }
 
 impl Engine {
@@ -60,6 +76,7 @@ impl Engine {
             base: 0,
             features: Vec::new(),
             frames: 0,
+            known: 0,
             mode: self.mode(live),
             state: State::new(team.clone()),
             search: self.transducer.search(beam, team.clone()),
@@ -70,9 +87,7 @@ impl Engine {
     /// Takes samples at 16 kHz, in [-1, 1].
     pub fn push(&self, s: &mut Stream, samples: &[f32]) {
         s.samples.extend_from_slice(samples);
-        if self.of(s).chunk > 0 {
-            self.step(s, false);
-        }
+        self.step(s, false);
     }
 
     /// Ends the sound. A model needs some silence before this to finish the last word.
@@ -92,7 +107,7 @@ impl Engine {
         }
     }
 
-    /// For an encoder outside of the engine: ends a whole recording, and gives its features.
+    /// For an encoder outside of the engine: ends a whole recording, and gives the features that are left.
     #[cfg(target_arch = "wasm32")]
     pub fn features<'a>(&self, s: &'a mut Stream) -> &'a [f32] {
         self.listen(s, true);
@@ -103,7 +118,7 @@ impl Engine {
     #[cfg(target_arch = "wasm32")]
     pub fn search(&self, s: &mut Stream, rows: &[f32]) {
         let team = s.team.clone();
-        team.gather(|| self.transducer.run(rows, &mut s.search));
+        team.gather(|| self.transducer.run(&rows[s.known * self.of(s).out.n..], &mut s.search));
         s.features.clear();
     }
 
@@ -114,10 +129,25 @@ impl Engine {
         if chunk == 0 {
             team.gather(|| {
                 self.listen(s, done);
-                let rows = self.encoder.run(&s.features, s.features.len() / BANDS, mode, &mut s.state);
-                self.transducer.run(&rows, &mut s.search);
+                let (mut at, width) = (0, mode.out.n);
+                while s.features.len() / BANDS - at > LONG {
+                    let x = &s.features[at * BANDS..][..LONG * BANDS];
+                    let cut = quiet(x);
+                    let n = cut * 4 + LAP + 7;
+                    let rows = self.encoder.run(&x[..n * BANDS], n, mode, &mut s.state);
+                    self.transducer.run(&rows[s.known * width..cut * width], &mut s.search);
+                    // The encoder joins up to 16 frames, and so the next part starts at a multiple of them.
+                    let next = (cut * 4 - LAP) / 16 * 16;
+                    s.known = cut - next / 4;
+                    at += next;
+                }
+                s.features.drain(..at * BANDS);
+                if done {
+                    let rows = self.encoder.run(&s.features, s.features.len() / BANDS, mode, &mut s.state);
+                    self.transducer.run(&rows[(s.known * width).min(rows.len())..], &mut s.search);
+                    s.features.clear();
+                }
             });
-            s.features.clear();
             return;
         }
         self.listen(s, done);
