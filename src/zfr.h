@@ -17,7 +17,7 @@ zfr_engine *zfr_load(uint8_t *model, size_t size, size_t threads); // the same f
 zfr_engine *zfr_load_over(uint8_t *base, size_t length, uint8_t *small, size_t size, size_t threads); // a small file that was made over `base`: takes back both
 float zfr_tail(const zfr_engine *, bool live);     // the silence, in seconds, to push before zfr_finish
 zfr_handle *zfr_stream(const zfr_engine *, size_t beam, size_t threads, bool live); // threads share this stream's work
-void zfr_push(const zfr_engine *, zfr_handle *, const float *samples, size_t count);
+void zfr_push(const zfr_engine *, zfr_handle *, const float *samples, size_t count); // also runs the model over what is complete, so not on a thread that records
 void zfr_finish(const zfr_engine *, zfr_handle *);
 const char *zfr_text(const zfr_engine *, zfr_handle *); // lives until the stream's next call
 void zfr_end(zfr_handle *);
@@ -60,7 +60,7 @@ const zfr_paths_t *zfr_paths(zfr_handle *); // lives until the next zfr_paths or
 void zfr_score(const zfr_engine *, zfr_handle *, size_t from, size_t to, int32_t a, int32_t b,
                const int32_t *tokens, const size_t *counts, size_t n, float *out);
 
-// The parts one at a time, for a search of one's own over a whole recording. `zfr_encode` doesn't cut long ones, as streams do.
+// The parts one at a time, for a search of one's own over a whole recording. Unlike a stream, `zfr_encode` doesn't cut long ones.
 typedef struct zfr_parts_t zfr_parts_t; // buffers and threads, for one caller at a time
 zfr_parts_t *zfr_parts(size_t threads);
 void zfr_dims(const zfr_engine *, size_t *k, size_t *vocab);

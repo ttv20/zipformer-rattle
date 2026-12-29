@@ -1,6 +1,6 @@
-"""python tests/detail.py [--build avx2|vnni] [--beam N] MODEL.zfr SOUND.f32... (of up to 19 seconds): a plain search in Python over the
+"""python tests/detail.py [--build avx2|vnni] [--beam N] MODEL.zfr SOUND.f32...: a plain search in Python over the
 engine's parts must give the same text, paths and scores as zfr_detail, and asking for those must not change the text.
-Both with zfr_distinct and without."""
+Both with zfr_distinct and without. The sounds may have up to 19 seconds, as zfr_encode doesn't cut longer ones."""
 import argparse
 import itertools
 import sys

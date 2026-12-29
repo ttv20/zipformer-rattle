@@ -1,7 +1,7 @@
 //! The Zipformer2 encoder, for whole recordings and for chunks of a stream.
 //!
 //! A sequence is a slice of rows, [frames, channels]. In a stream each layer keeps what its
-//! attention and convolutions need of the past. A recording is a stream of one chunk.
+//! attention and convolutions need of the past. A recording, or a part of one, is a stream of one chunk.
 
 use crate::linear::{self, Linear};
 use crate::fbank::BANDS;
@@ -715,7 +715,7 @@ pub struct Encoder {
     stacks: Vec<Stack>,
     down: Vec<Real>,
     pub modes: Vec<Mode>,
-    /// Those of runs that ended. The system takes longer to give new memory than to let it be used again.
+    /// The buffers of runs that ended, but for long ones. The system takes longer to give new memory than to let it be used again.
     spare: Mutex<Vec<Buffers>>,
 }
 
@@ -724,7 +724,7 @@ pub const AHEAD: usize = 13;
 
 /// A way to run the same weights: over a whole recording, or over a stream. Only these differ.
 pub struct Mode {
-    pub out: Linear,
+    out: Linear,
     /// The frames of features that a chunk takes and moves on by, or 0 for a whole recording.
     pub chunk: usize,
     left: usize,
@@ -807,15 +807,14 @@ impl Encoder {
         }
     }
 
-    /// Encodes `t` frames of 80 features each, a chunk or a whole recording. Gives a row for each 40 ms.
+    /// Encodes `t` frames of 80 features each, a chunk or a whole recording or a part of one. Gives a row for each 40 ms.
     pub fn run(&self, features: &[f32], t: usize, mode: &Mode, state: &mut State) -> Vec<f32> {
         if t < 9 {
             return Vec::new();
         }
-        let short = t <= SHORT;
         let mut buffers = self.spare.lock().unwrap().pop().unwrap_or_default();
         let out = self.run_in(&mut buffers, features, t, mode, state);
-        if short {
+        if t <= SHORT {
             self.spare.lock().unwrap().push(buffers);
         }
         out

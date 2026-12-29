@@ -116,7 +116,7 @@ class Zfr:
     # The parts, for a search of one's own.
 
     def encode(self, audio):
-        """A whole recording -> (rows [n, k], masked [n]). A row that an adaptive model steps over twice comes twice,
+        """A whole recording, which isn't cut as in a stream -> (rows [n, k], masked [n]). A row that an adaptive model steps over twice comes twice,
         the second time masked."""
         audio = np.ascontiguousarray(audio, np.float32)
         n = _N()

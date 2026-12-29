@@ -3,7 +3,7 @@
 //   const engine = await Zfr.load(await fetch('general.zfp'), wasm => fetch(wasm))
 //   const stream = engine.stream(6, true); stream.push(samples); stream.text; stream.finish(); stream.end()
 //
-// gpu.js can run the encoder of whole recordings on a GPU.
+// gpu.js can run the encoder of the last 20 seconds of whole recordings on a GPU.
 //
 // Several threads need a page with crossOriginIsolated. Then this has to run in a worker, since the main
 // thread of a page may not wait for others.

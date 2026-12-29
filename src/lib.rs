@@ -174,8 +174,8 @@ pub unsafe extern "C" fn zfr_finish(engine: *const Engine, stream: *mut Handle) 
     unsafe { (*engine).finish(&mut (*stream).stream) }
 }
 
-/// For the encoder on a GPU, in web/gpu.js: ends a whole recording like `zfr_finish`, but gives its features, `n` rows
-/// of 80, instead of running the encoder.
+/// For the encoder on a GPU, in web/gpu.js: ends a whole recording like `zfr_finish`, but gives the features that
+/// are left, `n` rows of 80, instead of running the encoder over them.
 ///
 /// # Safety
 /// See `zfr_push`.

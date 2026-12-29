@@ -1,5 +1,5 @@
 //! A recognizer: samples in, text out. The same calls serve both kinds of models. One that streams
-//! decodes as the sound arrives, and the other waits for its end.
+//! decodes as the sound arrives, and the other in parts of up to 20 seconds, the last one at the end.
 
 use crate::encoder::{AHEAD, Encoder, Mode, State};
 use crate::fbank::{BANDS, Fbank};
@@ -13,6 +13,9 @@ use std::sync::Arc;
 const LONG: usize = 2000;
 /// Frames on each side of a cut that both parts read, so that neither ends in the middle of what it hears.
 const LAP: usize = 200;
+/// Frames that make one row of the encoder, and those that its first convolutions need past the last row.
+const ROW: usize = 4;
+const EDGE: usize = 7;
 
 pub struct Engine {
     pub(crate) encoder: Encoder,
@@ -41,9 +44,9 @@ pub struct Stream {
 /// Where to cut a recording that goes on after these `LONG` frames, as a row of the encoder: at the quietest 0.3 seconds
 /// of the last eight before `LAP`.
 fn quiet(x: &[f32]) -> usize {
-    let last = (LONG - LAP - 7) / 4;
-    let loud = |row: usize| x[(row * 4 - 15) * BANDS..][..30 * BANDS].iter().sum::<f32>();
-    (last - 200..=last).rev().map(|row| (loud(row), row)).reduce(|a, b| if b.0 < a.0 { b } else { a }).unwrap().1
+    let last = (LONG - LAP - EDGE) / ROW;
+    let loud = |row: usize| x[(row * ROW - 15) * BANDS..][..30 * BANDS].iter().sum::<f32>();
+    (last - 200..=last).rev().min_by(|a, b| loud(*a).total_cmp(&loud(*b))).unwrap()
 }
 
 impl Engine {
@@ -118,8 +121,14 @@ impl Engine {
     #[cfg(target_arch = "wasm32")]
     pub fn search(&self, s: &mut Stream, rows: &[f32]) {
         let team = s.team.clone();
-        team.gather(|| self.transducer.run(&rows[s.known * self.of(s).out.n..], &mut s.search));
+        team.gather(|| self.last(s, rows));
+    }
+
+    /// Searches the rows of the last part, but for those that are known.
+    fn last(&self, s: &mut Stream, rows: &[f32]) {
+        self.transducer.run(&rows[s.known * self.transducer.joiner.k..], &mut s.search);
         s.features.clear();
+        s.known = 0;
     }
 
     fn step(&self, s: &mut Stream, done: bool) {
@@ -127,25 +136,27 @@ impl Engine {
         let chunk = mode.chunk;
         let team = s.team.clone();
         if chunk == 0 {
+            if !done && s.features.len() / BANDS + s.samples.len() / 160 <= LONG {
+                return;
+            }
             team.gather(|| {
                 self.listen(s, done);
-                let (mut at, width) = (0, mode.out.n);
+                let (mut at, width) = (0, self.transducer.joiner.k);
                 while s.features.len() / BANDS - at > LONG {
                     let x = &s.features[at * BANDS..][..LONG * BANDS];
                     let cut = quiet(x);
-                    let n = cut * 4 + LAP + 7;
+                    let n = cut * ROW + LAP + EDGE;
                     let rows = self.encoder.run(&x[..n * BANDS], n, mode, &mut s.state);
                     self.transducer.run(&rows[s.known * width..cut * width], &mut s.search);
                     // The encoder joins up to 16 frames, and so the next part starts at a multiple of them.
-                    let next = (cut * 4 - LAP) / 16 * 16;
-                    s.known = cut - next / 4;
+                    let next = (cut * ROW - LAP) / 16 * 16;
+                    s.known = cut - next / ROW;
                     at += next;
                 }
                 s.features.drain(..at * BANDS);
                 if done {
                     let rows = self.encoder.run(&s.features, s.features.len() / BANDS, mode, &mut s.state);
-                    self.transducer.run(&rows[(s.known * width).min(rows.len())..], &mut s.search);
-                    s.features.clear();
+                    self.last(s, &rows);
                 }
             });
             return;

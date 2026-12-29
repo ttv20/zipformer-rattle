@@ -1,4 +1,4 @@
-// abi MODEL.zfr SOUND.f32: two threads share one engine, and must give the same text, as must one from zfr_open,
+// abi MODEL.zfr SOUND.f32: two threads share one engine, and must give the same text, as must one from zfr_open in small pieces,
 // which also gives its paths and lends its parts. tests/detail.py checks what those say.
 #include "../src/zfr.h"
 #include <pthread.h>
@@ -7,7 +7,7 @@
 #include <string.h>
 static zfr_engine *engine;
 static float *sound;
-static size_t count;
+static size_t count, piece = -1; // of the sound, and of what one zfr_push takes
 static uint8_t *slurp(const char *path, size_t *size, int model) {
     FILE *f = fopen(path, "rb");
     if (!f) exit(2);
@@ -54,9 +54,9 @@ static void *run(void *detail) {
         zfr_prefer(s, p);
         zfr_phrases_end(p);
     }
-    size_t tail = zfr_tail(engine, false) * 16000;
+    size_t n, tail = zfr_tail(engine, false) * 16000;
     float *silence = calloc(tail, 4);
-    zfr_push(engine, s, sound, count);
+    for (size_t i = 0; i < count; i += n) zfr_push(engine, s, sound + i, n = count - i < piece ? count - i : piece);
     zfr_push(engine, s, silence, tail);
     zfr_finish(engine, s);
     char *text = strdup(zfr_text(engine, s));
@@ -75,6 +75,7 @@ int main(int c, char **a) {
     pthread_create(&t, 0, run, 0); x = run(0); pthread_join(t, &y);
     puts(x); zfr_unload(engine);
     if (zfr_open("/nowhere", 1) || !(engine = zfr_open(a[1], 1))) return 6;
+    piece = 1600;
     void *z = run(&wrong);
     if (!wrong) free(run(&distinct)); // whose text may differ
     if (!wrong) free(run(&phrases));  // also of these

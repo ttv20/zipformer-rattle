@@ -43,7 +43,7 @@ pub unsafe extern "C" fn zfr_dims(engine: *const Engine, k: *mut usize, vocab: *
     }
 }
 
-/// Encodes a whole recording (the mode that doesn't stream). The rows live until the next call.
+/// Encodes a whole recording (the mode that doesn't stream) at once, also a long one, which a stream would cut. The rows live until the next call.
 ///
 /// # Safety
 /// See `zfr_dims`; `samples` has `count` numbers.
